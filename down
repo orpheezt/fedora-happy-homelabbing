@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+GROUP_VARS="${REPO_ROOT}/group_vars/all.yml"
+
+usage() {
+  cat <<'EOF'
+Usage:
+  ./down                            Stop all homelab services (reverse dependency order)
+  ./down <service...>               Stop only the specified homelab service(s)
+  ./down -h | --help                Show this help message
+
+Notes:
+  Stopping services never deletes container data, NVMe mounts, secrets, or Quadlet symlinks.
+
+Examples:
+  ./down                            Stop the entire homelab stack and homelab-network.service
+  ./down forgejo grafana            Stop only forgejo.service and grafana.service
+EOF
+}
+
+get_service_units() {
+  awk '
+    /^homelab_services:/ { in_sec=1; next }
+    /^[^[:space:]]/ { in_sec=0 }
+    in_sec && /^[[:space:]]+unit:/ {
+      sub(/^[[:space:]]+unit:[[:space:]]*/, "")
+      gsub(/[[:space:]]+$/, "")
+      print
+    }
+  ' "$GROUP_VARS"
+}
+
+stop_unit() {
+  local unit="$1"
+  if systemctl --user is-active --quiet "$unit"; then
+    printf '  [stop] %s...\n' "$unit"
+    systemctl --user stop "$unit"
+  else
+    printf '  [skip] %s (not running)\n' "$unit"
+  fi
+}
+
+case "${1:-}" in
+  -h|--help)
+    usage
+    exit 0
+    ;;
+esac
+
+mapfile -t all_units < <(get_service_units)
+
+if [[ $# -eq 0 ]]; then
+  for (( idx=${#all_units[@]}-1; idx>=0; idx-- )); do
+    stop_unit "${all_units[idx]}"
+  done
+  stop_unit "homelab-network.service"
+else
+  targets=()
+  for arg in "$@"; do
+    unit="${arg%.service}.service"
+    found=0
+    for known in "${all_units[@]}"; do
+      if [[ "$known" == "$unit" ]]; then
+        found=1
+        break
+      fi
+    done
+    if [[ $found -eq 0 ]]; then
+      echo "Error: unknown service '${arg}'." >&2
+      echo "Known services: ${all_units[*]%.service}" >&2
+      exit 1
+    fi
+    targets+=("$unit")
+  done
+
+  for unit in "${targets[@]}"; do
+    stop_unit "$unit"
+  done
+fi

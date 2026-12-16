@@ -1,0 +1,449 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+NO_STATS=0
+SHOW_SECRETS=0
+
+usage() {
+  cat <<'EOF'
+Usage:
+  ./info               Show full homelab dashboard (services, health, resources, endpoints, storage)
+  ./info --no-stats    Skip live CPU/memory stats for instant output
+  ./info --secrets     Also display stored Podman secret values
+  ./info -h | --help   Show this help message
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --no-stats)
+      NO_STATS=1
+      shift
+      ;;
+    --secrets)
+      SHOW_SECRETS=1
+      shift
+      ;;
+    *)
+      echo "Error: unknown option '$1'." >&2
+      usage >&2
+      exit 1
+      ;;
+  esac
+done
+
+exec python3 - "$REPO_ROOT" "$NO_STATS" "$SHOW_SECRETS" <<'PYEOF'
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+try:
+    import yaml
+except ImportError:
+    print("Error: Python 'yaml' (PyYAML) module is required.", file=sys.stderr)
+    sys.exit(1)
+
+REPO_ROOT = Path(sys.argv[1])
+NO_STATS = sys.argv[2] == "1"
+SHOW_SECRETS = sys.argv[3] == "1"
+
+USE_COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+
+RESET = "\033[0m" if USE_COLOR else ""
+BOLD = "\033[1m" if USE_COLOR else ""
+DIM = "\033[2m" if USE_COLOR else ""
+GREEN = "\033[32m" if USE_COLOR else ""
+YELLOW = "\033[33m" if USE_COLOR else ""
+RED = "\033[31m" if USE_COLOR else ""
+CYAN = "\033[36m" if USE_COLOR else ""
+
+TCP_PORTS = {
+    "5432": "PostgreSQL",
+    "2222": "SSH",
+    "4317": "OTLP gRPC",
+}
+
+HTTP_PORT_LABELS = {
+    "80": "Reverse Proxy",
+    "3000": "Web UI",
+    "3001": "Web UI",
+    "9090": "Web UI / API",
+    "3100": "HTTP API",
+    "3200": "HTTP API",
+    "12345": "Web UI",
+    "4318": "OTLP HTTP",
+    "9100": "Metrics",
+    "9882": "Metrics",
+    "9333": "Master",
+    "8888": "Filer UI",
+    "8333": "S3 API",
+}
+
+
+def c(text: str, color: str) -> str:
+    return f"{color}{text}{RESET}" if color else text
+
+
+def run_cmd(cmd: list[str]) -> tuple[int, str]:
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        return proc.returncode, proc.stdout
+    except FileNotFoundError:
+        return 127, ""
+
+
+def parse_quadlet(path: Path) -> dict:
+    info = {
+        "container_name": path.stem,
+        "description": "",
+        "ports": [],
+        "memory_max": "",
+        "cpu_quota": "",
+    }
+    if not path.is_file():
+        return info
+    for raw_line in path.read_text().splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if key == "ContainerName":
+            info["container_name"] = val
+        elif key == "Description":
+            info["description"] = val
+        elif key == "PublishPort":
+            info["ports"].append(val)
+        elif key == "MemoryMax":
+            info["memory_max"] = val
+        elif key == "CPUQuota":
+            info["cpu_quota"] = val
+    return info
+
+
+def get_systemd_states(units: list[str]) -> dict[str, tuple[str, str]]:
+    states: dict[str, tuple[str, str]] = {}
+    if not units:
+        return states
+    rc, out = run_cmd([
+        "systemctl", "--user", "show",
+        "--property=Id,ActiveState,SubState",
+        *units,
+    ])
+    if rc != 0:
+        return states
+    for block in out.strip().split("\n\n"):
+        kv = {}
+        for line in block.splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                kv[k] = v
+        if "Id" in kv:
+            states[kv["Id"]] = (kv.get("ActiveState", "unknown"), kv.get("SubState", "unknown"))
+    return states
+
+
+def get_podman_containers() -> dict[str, dict]:
+    rc, out = run_cmd(["podman", "ps", "--all", "--format", "json"])
+    if rc != 0 or not out.strip():
+        return {}
+    try:
+        items = json.loads(out)
+    except json.JSONDecodeError:
+        return {}
+    result = {}
+    for item in items:
+        names = item.get("Names") or []
+        for name in names:
+            result[name] = item
+    return result
+
+
+def get_podman_stats() -> dict[str, dict]:
+    rc, out = run_cmd(["podman", "stats", "--no-stream", "--format", "json"])
+    if rc != 0 or not out.strip():
+        return {}
+    try:
+        items = json.loads(out)
+    except json.JSONDecodeError:
+        return {}
+    return {item.get("name", ""): item for item in items if item.get("name")}
+
+
+def get_podman_secrets() -> set[str]:
+    rc, out = run_cmd(["podman", "secret", "ls", "--format", "{{.Name}}"])
+    if rc != 0 or not out.strip():
+        return set()
+    return {line.strip() for line in out.splitlines() if line.strip()}
+
+
+def get_secret_value(name: str) -> str | None:
+    rc, out = run_cmd(["podman", "secret", "inspect", "--showsecret", "--format", "{{.SecretData}}", name])
+    if rc != 0:
+        return None
+    return out.strip()
+
+
+def get_expected_secrets() -> list[str]:
+    secrets_tasks = REPO_ROOT / "roles" / "secrets" / "tasks" / "main.yml"
+    if not secrets_tasks.is_file():
+        return []
+    try:
+        tasks = yaml.safe_load(secrets_tasks.read_text()) or []
+        for task in tasks:
+            facts = task.get("ansible.builtin.set_fact") or {}
+            if "homelab_secrets" in facts and isinstance(facts["homelab_secrets"], list):
+                return facts["homelab_secrets"]
+    except Exception:
+        return []
+    return []
+
+
+def parse_caddy_routes(path: Path) -> dict[tuple[str, str], str]:
+    routes: dict[tuple[str, str], str] = {}
+    if not path.is_file():
+        return routes
+    current_site: str | None = None
+    for raw_line in path.read_text().splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.endswith("{"):
+            site = line[:-1].strip()
+            if site and not site.startswith("{"):
+                current_site = site
+            else:
+                current_site = None
+        elif line == "}":
+            current_site = None
+        elif current_site and line.startswith("reverse_proxy "):
+            target = line.split()[1]
+            if ":" in target:
+                svc_name, container_port = target.rsplit(":", 1)
+                routes[(svc_name, container_port)] = current_site
+    return routes
+
+
+def format_endpoint(publish_port: str) -> tuple[str, str, str]:
+    # Expected formats: "127.0.0.1:3000:3000" or "3000:3000"
+    clean = publish_port.split("/")[0]
+    parts = clean.split(":")
+    if len(parts) == 3:
+        host, host_port, container_port = parts
+    elif len(parts) == 2:
+        host, host_port, container_port = "127.0.0.1", parts[0], parts[1]
+    else:
+        return publish_port, "", ""
+
+    if host_port in TCP_PORTS:
+        return f"{host}:{host_port}", TCP_PORTS[host_port], container_port
+    label = HTTP_PORT_LABELS.get(host_port, "HTTP")
+    return f"http://{host}:{host_port}", label, container_port
+
+
+def format_mem(mem_usage: str, mem_limit: str) -> str:
+    if not mem_usage:
+        return f"- / {mem_limit}" if mem_limit else "-"
+    used = mem_usage.split("/")[0].strip()
+    if mem_limit:
+        return f"{used} / {mem_limit}"
+    return mem_usage
+
+
+def print_table(headers: list[str], rows: list[list[tuple[str, str]]]) -> None:
+    widths = [len(h) for h in headers]
+    for row in rows:
+        for i, (text, _) in enumerate(row):
+            widths[i] = max(widths[i], len(text))
+
+    header_line = "  ".join(c(h.ljust(widths[i]), BOLD) for i, h in enumerate(headers))
+    sep_line = "  ".join(c("-" * widths[i], DIM) for i in range(len(headers)))
+    print(f"  {header_line}")
+    print(f"  {sep_line}")
+    for row in rows:
+        cells = []
+        for i, (text, color) in enumerate(row):
+            padded = text.ljust(widths[i])
+            cells.append(c(padded, color))
+        print("  " + "  ".join(cells))
+
+
+def main() -> None:
+    group_vars = yaml.safe_load((REPO_ROOT / "group_vars" / "all.yml").read_text()) or {}
+    services = group_vars.get("homelab_services") or []
+    mounts = group_vars.get("homelab_mounts") or []
+
+    quadlets = {
+        svc["name"]: parse_quadlet(REPO_ROOT / "quadlets" / f"{svc['name']}.container")
+        for svc in services
+    }
+
+    all_units = [svc["unit"] for svc in services] + ["homelab-network.service", "podman.socket"]
+    unit_states = get_systemd_states(all_units)
+    containers = get_podman_containers()
+
+    any_running = any(
+        containers.get(quadlets[svc["name"]]["container_name"], {}).get("State") == "running"
+        for svc in services
+    )
+    stats = {} if (NO_STATS or not any_running) else get_podman_stats()
+
+    # Section 1: Services
+    print(c("SERVICES", BOLD + CYAN))
+    svc_rows = []
+    running_count = 0
+    for svc in services:
+        name = svc["name"]
+        unit = svc["unit"]
+        q = quadlets[name]
+        cname = q["container_name"]
+
+        active, sub = unit_states.get(unit, ("unknown", "unknown"))
+        state_str = f"{active}/{sub}"
+        if active == "active" and sub == "running":
+            state_color = GREEN
+            running_count += 1
+        elif active in ("activating", "reloading"):
+            state_color = YELLOW
+        elif active == "failed":
+            state_color = RED
+        else:
+            state_color = DIM
+
+        ctr = containers.get(cname)
+        if ctr:
+            status_str = ctr.get("Status") or ctr.get("State") or "-"
+            if "(healthy)" in status_str:
+                status_color = GREEN
+            elif "(unhealthy)" in status_str:
+                status_color = RED
+            elif "(starting)" in status_str:
+                status_color = YELLOW
+            elif ctr.get("State") == "running":
+                status_color = ""
+            else:
+                status_color = DIM
+        else:
+            status_str = "not created"
+            status_color = DIM
+
+        st = stats.get(cname, {})
+        cpu_str = st.get("cpu_percent", "-") if not NO_STATS else "skipped"
+        mem_str = format_mem(st.get("mem_usage", ""), q["memory_max"]) if not NO_STATS else (f"- / {q['memory_max']}" if q["memory_max"] else "-")
+
+        svc_rows.append([
+            (name, BOLD),
+            (state_str, state_color),
+            (status_str, status_color),
+            (cpu_str, DIM if cpu_str in ("-", "skipped") else ""),
+            (mem_str, DIM if mem_str.startswith("-") else ""),
+        ])
+
+    print_table(["SERVICE", "SYSTEMD", "CONTAINER / HEALTH", "CPU", "MEMORY / LIMIT"], svc_rows)
+    print()
+
+    # Section 2: Endpoints
+    print(c("ENDPOINTS", BOLD + CYAN))
+    caddy_routes = parse_caddy_routes(REPO_ROOT / "config" / "caddy" / "Caddyfile")
+    caddy_active = unit_states.get("caddy.service", ("unknown", "unknown"))[0] == "active"
+    ep_rows = []
+    for svc in services:
+        name = svc["name"]
+        unit = svc["unit"]
+        active, _ = unit_states.get(unit, ("unknown", "unknown"))
+        up_color = "" if active == "active" else DIM
+        for port_spec in quadlets[name]["ports"]:
+            addr, label, container_port = format_endpoint(port_spec)
+            route_url = caddy_routes.get((name, container_port), "-")
+            route_color = CYAN if (route_url != "-" and active == "active" and caddy_active) else DIM
+            ep_rows.append([
+                (name, BOLD if active == "active" else DIM),
+                (label, up_color),
+                (route_url, route_color),
+                (addr, CYAN if (active == "active" and addr.startswith("http")) else up_color),
+            ])
+    print_table(["SERVICE", "TYPE", "URL", "ADDRESS"], ep_rows)
+    print()
+
+    # Section 3: Storage (NVMe Mounts)
+    print(c("STORAGE (NVME MOUNTS)", BOLD + CYAN))
+    mount_rows = []
+    for m in mounts:
+        mp = m["mount"]
+        rc, _ = run_cmd(["mountpoint", "-q", mp])
+        if rc == 0:
+            df_rc, df_out = run_cmd(["df", "-h", "--output=used,size,pcent,avail", mp])
+            if df_rc == 0 and len(df_out.strip().splitlines()) >= 2:
+                used, size, pcent, avail = df_out.strip().splitlines()[1].split()
+                pct_num = int(pcent.rstrip("%")) if pcent.rstrip("%").isdigit() else 0
+                pct_color = RED if pct_num >= 90 else (YELLOW if pct_num >= 75 else GREEN)
+                mount_rows.append([
+                    (mp, ""),
+                    ("mounted", GREEN),
+                    (f"{used} / {size}", ""),
+                    (pcent, pct_color),
+                    (avail, ""),
+                ])
+            else:
+                mount_rows.append([(mp, ""), ("mounted", GREEN), ("-", DIM), ("-", DIM), ("-", DIM)])
+        else:
+            mount_rows.append([(mp, ""), ("unmounted", RED), ("-", DIM), ("-", DIM), ("-", DIM)])
+    print_table(["MOUNT", "STATUS", "USED / SIZE", "USE%", "AVAIL"], mount_rows)
+    print()
+
+    # Section 4: System Summary
+    print(c("SUMMARY", BOLD + CYAN))
+    net_active, net_sub = unit_states.get("homelab-network.service", ("unknown", "unknown"))
+    sock_active, sock_sub = unit_states.get("podman.socket", ("unknown", "unknown"))
+    existing_secrets = get_podman_secrets()
+    expected_secrets = get_expected_secrets()
+
+    if expected_secrets:
+        missing = [s for s in expected_secrets if s not in existing_secrets]
+        present_cnt = len(expected_secrets) - len(missing)
+        if not missing:
+            secrets_str = c(f"{present_cnt}/{len(expected_secrets)} present", GREEN)
+        else:
+            secrets_str = c(f"{present_cnt}/{len(expected_secrets)} present (missing: {', '.join(missing)})", RED)
+    else:
+        secrets_str = f"{len(existing_secrets)} present"
+
+    svc_color = GREEN if running_count == len(services) else (YELLOW if running_count > 0 else RED)
+    net_color = GREEN if net_active == "active" else DIM
+    sock_color = GREEN if sock_active == "active" else YELLOW
+
+    print(f"  Services : {c(f'{running_count}/{len(services)} running', svc_color)}")
+    print(f"  Network  : homelab-network.service ({c(f'{net_active}/{net_sub}', net_color)})")
+    print(f"  Socket   : podman.socket ({c(f'{sock_active}/{sock_sub}', sock_color)})")
+    print(f"  Secrets  : {secrets_str}")
+
+    if SHOW_SECRETS:
+        print()
+        print(c("SECRETS", BOLD + CYAN))
+        ordered_names = list(expected_secrets)
+        for extra in sorted(existing_secrets - set(expected_secrets)):
+            ordered_names.append(extra)
+        secret_rows = []
+        for sname in ordered_names:
+            if sname in existing_secrets:
+                val = get_secret_value(sname)
+                if val is not None:
+                    secret_rows.append([(sname, BOLD), (val, "")])
+                else:
+                    secret_rows.append([(sname, BOLD), ("<error reading>", RED)])
+            else:
+                secret_rows.append([(sname, BOLD), ("missing", RED)])
+        print_table(["SECRET", "VALUE"], secret_rows)
+
+
+if __name__ == "__main__":
+    main()
+PYEOF

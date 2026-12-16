@@ -7,7 +7,7 @@ This workflow uses the local Forgejo instance (`http://orphee.forgejo`, stored o
 `quadlets/forgejo.container` is tuned to handle multi-gigabyte repositories without OOMs or timeouts:
 
 - `MemoryMax=8G` (up from `2G`) so `git index-pack` and `git gc` have headroom on large packfiles.
-- Extended `[git.timeout]` values (encoded via Forgejo's `_0X2E_` dot escaping):
+- Extended `[git.timeout]` values:
   - `MIGRATE=3600` (1 hour for initial mirror clone)
   - `MIRROR=1800`, `CLONE=1800`, `PULL=1800`, `GC=1800` (30 minutes each)
 - `FORGEJO__mirror__ENABLED=true` and `FORGEJO__mirror__DEFAULT_INTERVAL=8h`.

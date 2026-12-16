@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+GROUP_VARS="${REPO_ROOT}/group_vars/all.yml"
+
+usage() {
+  cat <<'EOF'
+Usage:
+  ./up [ansible-playbook args...]   Converge and start the full homelab stack via Ansible
+  ./up --fast [service...]          Start deployed Quadlet units directly via systemctl --user
+  ./up -h | --help                  Show this help message
+
+Examples:
+  ./up                              Run ansible-playbook playbook.yml
+  ./up --check --diff               Dry-run Ansible converge with diffs
+  ./up --fast                       Start all services in dependency order without Ansible
+  ./up --fast postgres forgejo      Start only specific services via systemctl --user
+EOF
+}
+
+get_service_units() {
+  awk '
+    /^homelab_services:/ { in_sec=1; next }
+    /^[^[:space:]]/ { in_sec=0 }
+    in_sec && /^[[:space:]]+unit:/ {
+      sub(/^[[:space:]]+unit:[[:space:]]*/, "")
+      gsub(/[[:space:]]+$/, "")
+      print
+    }
+  ' "$GROUP_VARS"
+}
+
+fast_start() {
+  mapfile -t all_units < <(get_service_units)
+  local targets=()
+
+  if [[ $# -eq 0 ]]; then
+    targets=("${all_units[@]}")
+  else
+    for arg in "$@"; do
+      local unit="${arg%.service}.service"
+      local found=0
+      for known in "${all_units[@]}"; do
+        if [[ "$known" == "$unit" ]]; then
+          found=1
+          break
+        fi
+      done
+      if [[ $found -eq 0 ]]; then
+        echo "Error: unknown service '${arg}'." >&2
+        echo "Known services: ${all_units[*]%.service}" >&2
+        exit 1
+      fi
+      targets+=("$unit")
+    done
+  fi
+
+  for unit in "${targets[@]}"; do
+    if [[ "$unit" == "podman-exporter.service" ]]; then
+      systemctl --user start podman.socket
+    fi
+    if systemctl --user is-active --quiet "$unit"; then
+      printf '  [ok]    %s (already running)\n' "$unit"
+    else
+      printf '  [start] %s...\n' "$unit"
+      systemctl --user start "$unit"
+    fi
+  done
+}
+
+case "${1:-}" in
+  -h|--help)
+    usage
+    exit 0
+    ;;
+  --fast)
+    shift
+    fast_start "$@"
+    exit 0
+    ;;
+esac
+
+if ! command -v ansible-playbook >/dev/null 2>&1; then
+  echo "Error: 'ansible-playbook' not found in PATH." >&2
+  exit 1
+fi
+
+cd "$REPO_ROOT"
+exec ansible-playbook playbook.yml "$@"
