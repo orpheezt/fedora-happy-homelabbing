@@ -70,6 +70,11 @@ homelab_services:
     watched_files:
       - quadlets/caddy.container
       - config/caddy/Caddyfile
+  - name: tsbridge
+    unit: tsbridge.service
+    watched_files:
+      - quadlets/tsbridge.container
+      - config/tsbridge/tsbridge.toml
 
 postgres_service_databases:
   - name: forgejo

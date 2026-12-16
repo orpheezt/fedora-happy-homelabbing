@@ -1,0 +1,28 @@
+[tailscale]
+oauth_client_id_env = "TS_OAUTH_CLIENT_ID"
+oauth_client_secret_env = "TS_OAUTH_CLIENT_SECRET"
+default_tags = ["tag:homelab"]
+state_dir = "/var/lib/tsbridge"
+
+[global]
+metrics_addr = ":9090"
+
+[[services]]
+name = "celestial-forgejo"
+backend_addr = "forgejo:3000"
+
+[[services]]
+name = "celestial-grafana"
+backend_addr = "grafana:3000"
+
+[[services]]
+name = "celestial-prometheus"
+backend_addr = "prometheus:9090"
+
+[[services]]
+name = "celestial-alloy"
+backend_addr = "alloy:12345"
+
+[[services]]
+name = "celestial-seaweedfs"
+backend_addr = "seaweedfs:8888"

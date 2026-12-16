@@ -21,9 +21,9 @@ Environment=FORGEJO__database__DB_TYPE=postgres
 Environment=FORGEJO__database__HOST=postgres:5432
 Environment=FORGEJO__database__NAME=forgejo
 Environment=FORGEJO__database__USER=forgejo
-Environment=FORGEJO__server__DOMAIN=orphee.forgejo
-Environment=FORGEJO__server__ROOT_URL=http://orphee.forgejo/
-Environment=FORGEJO__server__SSH_DOMAIN=orphee.forgejo
+Environment=FORGEJO__server__DOMAIN=celestial-forgejo.encke-iguana.ts.net
+Environment=FORGEJO__server__ROOT_URL=https://celestial-forgejo.encke-iguana.ts.net/
+Environment=FORGEJO__server__SSH_DOMAIN=orphee-dk.encke-iguana.ts.net
 Environment=FORGEJO__server__SSH_PORT=2222
 Environment=FORGEJO__security__INSTALL_LOCK=true
 Environment=FORGEJO__metrics__ENABLED=true

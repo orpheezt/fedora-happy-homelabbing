@@ -1,0 +1,35 @@
+[Unit]
+Description=tsbridge Tailscale Reverse Proxy
+After=network-online.target forgejo.service grafana.service prometheus.service alloy.service seaweedfs.service
+
+[Container]
+Image=ghcr.io/jtdowney/tsbridge:v0.15.2
+ContainerName=tsbridge
+Network=homelab.network
+NetworkAlias=tsbridge
+
+Volume=/home/orpheezt/personal/homelab/config/tsbridge/tsbridge.toml:/etc/tsbridge/tsbridge.toml:ro,Z
+Volume=/home/orpheezt/.local/state/tsbridge:/var/lib/tsbridge:Z
+
+Secret=tsbridge_oauth_client_id,type=env,target=TS_OAUTH_CLIENT_ID
+Secret=tsbridge_oauth_client_secret,type=env,target=TS_OAUTH_CLIENT_SECRET
+
+Exec=-config /etc/tsbridge/tsbridge.toml
+
+HealthCmd=wget -qO- http://127.0.0.1:9090/metrics >/dev/null || exit 1
+HealthInterval=30s
+HealthTimeout=5s
+HealthRetries=3
+HealthStartPeriod=30s
+
+[Service]
+Restart=always
+RestartSec=5
+TimeoutStartSec=600
+
+CPUQuota=100%
+MemoryMax=256M
+MemorySwapMax=0
+
+[Install]
+WantedBy=default.target

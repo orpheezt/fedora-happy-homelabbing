@@ -31,12 +31,16 @@
 
 - name: Ensure user Quadlet and state directories exist
   ansible.builtin.file:
-    path: "{{ item }}"
+    path: "{{ item.path }}"
     state: directory
-    mode: "0755"
+    mode: "{{ item.mode }}"
   loop:
-    - "{{ lookup('env', 'HOME') }}/.config/containers/systemd"
-    - "{{ lookup('env', 'HOME') }}/.local/state/homelab-ansible"
+    - path: "{{ lookup('env', 'HOME') }}/.config/containers/systemd"
+      mode: "0755"
+    - path: "{{ lookup('env', 'HOME') }}/.local/state/homelab-ansible"
+      mode: "0755"
+    - path: "{{ lookup('env', 'HOME') }}/.local/state/tsbridge"
+      mode: "0700"
 
 - name: Find Quadlet unit files in repository
   ansible.builtin.find:

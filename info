@@ -42,6 +42,7 @@ import json
 import os
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 try:
@@ -196,15 +197,47 @@ def get_expected_secrets() -> list[str]:
     secrets_tasks = REPO_ROOT / "roles" / "secrets" / "tasks" / "main.yml"
     if not secrets_tasks.is_file():
         return []
+    result: list[str] = []
     try:
         tasks = yaml.safe_load(secrets_tasks.read_text()) or []
         for task in tasks:
             facts = task.get("ansible.builtin.set_fact") or {}
             if "homelab_secrets" in facts and isinstance(facts["homelab_secrets"], list):
-                return facts["homelab_secrets"]
+                result.extend(facts["homelab_secrets"])
+            if "ansible.builtin.fail" in task and isinstance(task.get("loop"), list):
+                result.extend(task["loop"])
     except Exception:
-        return []
-    return []
+        return result
+    return result
+
+
+def get_tailnet_suffix() -> str:
+    rc, out = run_cmd(["tailscale", "status", "--json"])
+    if rc == 0 and out.strip():
+        try:
+            suffix = json.loads(out).get("MagicDNSSuffix") or ""
+            if suffix:
+                return suffix.strip(".")
+        except json.JSONDecodeError:
+            pass
+    return "ts.net"
+
+
+def parse_tsbridge_routes(path: Path, suffix: str) -> dict[tuple[str, str], str]:
+    routes: dict[tuple[str, str], str] = {}
+    if not path.is_file():
+        return routes
+    try:
+        cfg = tomllib.loads(path.read_text())
+    except Exception:
+        return routes
+    for svc in cfg.get("services") or []:
+        name = svc.get("name")
+        backend = svc.get("backend_addr", "")
+        if name and ":" in backend:
+            svc_name, container_port = backend.rsplit(":", 1)
+            routes[(svc_name, container_port)] = f"https://{name}.{suffix}"
+    return routes
 
 
 def parse_caddy_routes(path: Path) -> dict[tuple[str, str], str]:
@@ -354,6 +387,9 @@ def main() -> None:
     print(c("ENDPOINTS", BOLD + CYAN))
     caddy_routes = parse_caddy_routes(REPO_ROOT / "config" / "caddy" / "Caddyfile")
     caddy_active = unit_states.get("caddy.service", ("unknown", "unknown"))[0] == "active"
+    ts_suffix = get_tailnet_suffix()
+    ts_routes = parse_tsbridge_routes(REPO_ROOT / "config" / "tsbridge" / "tsbridge.toml", ts_suffix)
+    ts_active = unit_states.get("tsbridge.service", ("unknown", "unknown"))[0] == "active"
     ep_rows = []
     for svc in services:
         name = svc["name"]
@@ -364,13 +400,16 @@ def main() -> None:
             addr, label, container_port = format_endpoint(port_spec)
             route_url = caddy_routes.get((name, container_port), "-")
             route_color = CYAN if (route_url != "-" and active == "active" and caddy_active) else DIM
+            ts_url = ts_routes.get((name, container_port), "-")
+            ts_color = CYAN if (ts_url != "-" and active == "active" and ts_active) else DIM
             ep_rows.append([
                 (name, BOLD if active == "active" else DIM),
                 (label, up_color),
+                (ts_url, ts_color),
                 (route_url, route_color),
                 (addr, CYAN if (active == "active" and addr.startswith("http")) else up_color),
             ])
-    print_table(["SERVICE", "TYPE", "URL", "ADDRESS"], ep_rows)
+    print_table(["SERVICE", "TYPE", "TAILSCALE", "LOCAL URL", "ADDRESS"], ep_rows)
     print()
 
     # Section 3: Storage (NVMe Mounts)
