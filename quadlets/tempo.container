@@ -1,0 +1,30 @@
+[Unit]
+Description=Grafana Tempo Distributed Tracing
+After=local-fs.target network-online.target
+RequiresMountsFor=/mnt/tempo-data
+
+[Container]
+Image=docker.io/grafana/tempo:3.1.2
+ContainerName=tempo
+UserNS=keep-id:uid=10001,gid=10001
+Network=homelab.network
+NetworkAlias=tempo
+
+Volume=/mnt/tempo-data/data:/var/tempo:Z
+Volume=/home/orpheezt/personal/homelab/config/tempo/tempo-config.yaml:/etc/tempo.yaml:ro,Z
+
+PublishPort=127.0.0.1:3200:3200
+
+Exec=-config.file=/etc/tempo.yaml
+
+[Service]
+Restart=always
+RestartSec=5
+TimeoutStartSec=600
+
+CPUQuota=200%
+MemoryMax=1536M
+MemorySwapMax=0
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,37 @@
+[Unit]
+Description=Grafana Alloy Telemetry Collector
+After=local-fs.target postgres.service prometheus.service loki.service tempo.service node-exporter.service podman-exporter.service seaweedfs.service grafana.service
+Requires=prometheus.service loki.service tempo.service
+RequiresMountsFor=/mnt/alloy-data
+
+[Container]
+Image=docker.io/grafana/alloy:v1.23.0
+ContainerName=alloy
+Network=homelab.network
+NetworkAlias=alloy
+SecurityLabelDisable=true
+
+Volume=/mnt/alloy-data/data:/var/lib/alloy/data:Z
+Volume=/home/orpheezt/personal/homelab/config/alloy/config.alloy:/etc/alloy/config.alloy:ro,Z
+Volume=/var/log/journal:/var/log/journal:ro
+Volume=/run/log/journal:/run/log/journal:ro
+
+Secret=alloy_db_password,type=mount
+
+PublishPort=127.0.0.1:12345:12345
+PublishPort=127.0.0.1:4317:4317
+PublishPort=127.0.0.1:4318:4318
+
+Exec=run --server.http.listen-addr=0.0.0.0:12345 --storage.path=/var/lib/alloy/data /etc/alloy/config.alloy
+
+[Service]
+Restart=always
+RestartSec=5
+TimeoutStartSec=600
+
+CPUQuota=150%
+MemoryMax=1G
+MemorySwapMax=0
+
+[Install]
+WantedBy=default.target

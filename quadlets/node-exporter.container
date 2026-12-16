@@ -1,0 +1,36 @@
+[Unit]
+Description=Prometheus Node Exporter
+After=network-online.target
+
+[Container]
+Image=docker.io/prom/node-exporter:v1.13.1
+ContainerName=node-exporter
+Network=homelab.network
+NetworkAlias=node-exporter
+SecurityLabelDisable=true
+
+Volume=/proc:/host/proc:ro
+Volume=/sys:/host/sys:ro
+Volume=/:/host/root:ro,rslave
+
+PublishPort=127.0.0.1:9100:9100
+
+Exec=--path.procfs=/host/proc --path.sysfs=/host/sys --path.rootfs=/host/root --collector.filesystem.mount-points-exclude=^/(sys|proc|dev|host|etc)($$|/)
+
+HealthCmd=wget -q --spider http://127.0.0.1:9100/metrics || exit 1
+HealthInterval=30s
+HealthTimeout=5s
+HealthRetries=3
+HealthStartPeriod=10s
+
+[Service]
+Restart=always
+RestartSec=5
+TimeoutStartSec=600
+
+CPUQuota=50%
+MemoryMax=256M
+MemorySwapMax=0
+
+[Install]
+WantedBy=default.target

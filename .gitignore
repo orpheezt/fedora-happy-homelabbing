@@ -1,0 +1,20 @@
+# Ansible
+*.retry
+.ansible/
+
+# Secrets / local overrides
+.env
+.env.*
+*.secret
+*.key
+*.pem
+
+# Python / uv
+__pycache__/
+*.py[cod]
+.venv/
+
+# Editor / OS
+.DS_Store
+*.swp
+*~

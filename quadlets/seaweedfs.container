@@ -1,0 +1,37 @@
+[Unit]
+Description=SeaweedFS Object & File Storage (Master, Volume, Filer, S3)
+After=local-fs.target network-online.target
+RequiresMountsFor=/mnt/seaweedfs-data
+
+[Container]
+Image=docker.io/chrislusf/seaweedfs:4.58
+ContainerName=seaweedfs
+UserNS=keep-id
+Network=homelab.network
+NetworkAlias=seaweedfs
+
+Volume=/mnt/seaweedfs-data/data:/data:Z
+
+PublishPort=127.0.0.1:9333:9333
+PublishPort=127.0.0.1:8888:8888
+PublishPort=127.0.0.1:8333:8333
+
+Exec=server -dir=/data -ip=seaweedfs -master.port=9333 -master.volumeSizeLimitMB=1024 -volume.port=8080 -volume.max=0 -filer -filer.port=8888 -s3 -s3.port=8333 -metricsPort=9324
+
+HealthCmd=wget -qO- http://127.0.0.1:9333/cluster/healthz || exit 1
+HealthInterval=30s
+HealthTimeout=5s
+HealthRetries=3
+HealthStartPeriod=15s
+
+[Service]
+Restart=always
+RestartSec=5
+TimeoutStartSec=600
+
+CPUQuota=200%
+MemoryMax=1G
+MemorySwapMax=0
+
+[Install]
+WantedBy=default.target

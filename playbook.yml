@@ -1,0 +1,8 @@
+---
+- name: Deploy homelab stack
+  hosts: localhost
+  gather_facts: false
+  roles:
+    - secrets
+    - quadlets
+    - postgres_dbs

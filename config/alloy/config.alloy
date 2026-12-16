@@ -1,0 +1,139 @@
+local.file "alloy_db_password" {
+  filename = "/run/secrets/alloy_db_password"
+}
+
+prometheus.exporter.postgres "postgres" {
+  data_source_names = [
+    string.format(
+      "postgresql://alloy_monitor:%s@postgres:5432/postgres?sslmode=disable",
+      string.trim_space(local.file.alloy_db_password.content),
+    ),
+  ]
+  enabled_collectors = [
+    "database",
+    "locks",
+    "stat_bgwriter",
+    "stat_database",
+    "stat_statements",
+    "stat_user_tables",
+    "wal",
+  ]
+}
+
+prometheus.scrape "postgres" {
+  targets         = prometheus.exporter.postgres.postgres.targets
+  forward_to      = [prometheus.remote_write.local.receiver]
+  scrape_interval = "15s"
+  job_name        = "postgres"
+}
+
+prometheus.scrape "homelab_services" {
+  targets = [
+    { "__address__" = "forgejo:3000",          "job" = "forgejo" },
+    { "__address__" = "node-exporter:9100",    "job" = "node" },
+    { "__address__" = "loki:3100",             "job" = "loki" },
+    { "__address__" = "tempo:3200",            "job" = "tempo" },
+    { "__address__" = "grafana:3000",          "job" = "grafana" },
+    { "__address__" = "seaweedfs:9324",        "job" = "seaweedfs" },
+    { "__address__" = "podman-exporter:9882",  "job" = "podman" },
+    { "__address__" = "127.0.0.1:12345",       "job" = "alloy" },
+  ]
+  forward_to      = [prometheus.remote_write.local.receiver]
+  scrape_interval = "15s"
+}
+
+prometheus.remote_write "local" {
+  endpoint {
+    url = "http://prometheus:9090/api/v1/write"
+  }
+}
+
+loki.relabel "journal" {
+  forward_to = []
+
+  // Keep only container logs (skip host/desktop user session noise)
+  rule {
+    source_labels = ["__journal_container_name"]
+    regex         = ".+"
+    action        = "keep"
+  }
+  rule {
+    source_labels = ["__journal__systemd_user_unit"]
+    target_label  = "systemd_unit"
+  }
+  rule {
+    source_labels = ["__journal_container_name"]
+    target_label  = "container_name"
+  }
+  rule {
+    source_labels = ["__journal_container_name"]
+    regex         = "(.+)"
+    target_label  = "service_name"
+  }
+  rule {
+    source_labels = ["__journal_priority_keyword"]
+    target_label  = "level"
+  }
+}
+
+loki.source.journal "homelab" {
+  path          = "/var/log/journal"
+  matches       = "_UID=1000"
+  relabel_rules = loki.relabel.journal.rules
+  forward_to    = [loki.process.normalize_level.receiver]
+}
+
+loki.process "normalize_level" {
+  // Extract real log level from structured (logfmt/JSON) or PostgreSQL/Go log lines
+  // when journald defaults container stdout priority to "info".
+  stage.regex {
+    expression = "(?i)(?:level=|\"level\"\\s*:\\s*\"|\\[)(?P<extracted_level>debug|info|warn|warning|error|err|fatal|critical)(?:\\]|\"|\\s|$)"
+  }
+  stage.regex {
+    expression = "(?i)^\\S+\\s+\\S+\\s+\\S+\\s+\\[\\d+\\]\\s+(?P<pg_level>LOG|INFO|NOTICE|WARNING|ERROR|FATAL|PANIC):"
+  }
+  stage.regex {
+    expression = "^(?P<glog_level>[IWEF])\\d{4}\\s+\\d{2}:\\d{2}:\\d{2}\\.\\d+"
+  }
+  stage.template {
+    source   = "detected_level"
+    template = "{{ if .extracted_level }}{{ ToLower .extracted_level }}{{ else if .pg_level }}{{ ToLower .pg_level }}{{ else if eq .glog_level \"I\" }}info{{ else if eq .glog_level \"W\" }}warn{{ else if eq .glog_level \"E\" }}error{{ else if eq .glog_level \"F\" }}fatal{{ end }}"
+  }
+  stage.template {
+    source   = "normalized_level"
+    template = "{{ if or (eq .detected_level \"err\") (eq .detected_level \"error\") (eq .detected_level \"fatal\") (eq .detected_level \"panic\") (eq .detected_level \"critical\") }}error{{ else if or (eq .detected_level \"warn\") (eq .detected_level \"warning\") }}warn{{ else if or (eq .detected_level \"log\") (eq .detected_level \"info\") (eq .detected_level \"notice\") }}info{{ else if eq .detected_level \"debug\" }}debug{{ end }}"
+  }
+  stage.labels {
+    values = {
+      level = "normalized_level",
+    }
+  }
+  forward_to = [loki.write.local.receiver]
+}
+
+loki.write "local" {
+  endpoint {
+    url = "http://loki:3100/loki/api/v1/push"
+  }
+}
+
+otelcol.receiver.otlp "default" {
+  grpc {
+    endpoint = "0.0.0.0:4317"
+  }
+  http {
+    endpoint = "0.0.0.0:4318"
+  }
+  output {
+    traces = [otelcol.exporter.otlp.tempo.input]
+  }
+}
+
+otelcol.exporter.otlp "tempo" {
+  client {
+    endpoint = "tempo:4317"
+    tls {
+      insecure = true
+    }
+  }
+}

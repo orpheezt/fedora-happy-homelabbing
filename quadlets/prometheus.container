@@ -1,0 +1,36 @@
+[Unit]
+Description=Prometheus Metrics TSDB
+After=local-fs.target network-online.target
+RequiresMountsFor=/mnt/prometheus-data
+
+[Container]
+Image=docker.io/prom/prometheus:v3.17.0
+ContainerName=prometheus
+UserNS=keep-id:uid=65534,gid=65534
+Network=homelab.network
+NetworkAlias=prometheus
+
+Volume=/mnt/prometheus-data/data:/prometheus:Z
+Volume=/home/orpheezt/personal/homelab/config/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro,Z
+
+PublishPort=127.0.0.1:9090:9090
+
+Exec=--config.file=/etc/prometheus/prometheus.yml --storage.tsdb.path=/prometheus --storage.tsdb.retention.time=30d --storage.tsdb.retention.size=32GB --web.enable-remote-write-receiver --web.enable-lifecycle
+
+HealthCmd=wget -qO- http://127.0.0.1:9090/-/ready || exit 1
+HealthInterval=30s
+HealthTimeout=5s
+HealthRetries=3
+HealthStartPeriod=15s
+
+[Service]
+Restart=always
+RestartSec=5
+TimeoutStartSec=600
+
+CPUQuota=200%
+MemoryMax=2G
+MemorySwapMax=0
+
+[Install]
+WantedBy=default.target

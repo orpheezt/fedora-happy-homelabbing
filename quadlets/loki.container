@@ -1,0 +1,30 @@
+[Unit]
+Description=Grafana Loki Log Aggregation
+After=local-fs.target network-online.target
+RequiresMountsFor=/mnt/loki-data
+
+[Container]
+Image=docker.io/grafana/loki:3.7.11
+ContainerName=loki
+UserNS=keep-id:uid=10001,gid=10001
+Network=homelab.network
+NetworkAlias=loki
+
+Volume=/mnt/loki-data/data:/loki:Z
+Volume=/home/orpheezt/personal/homelab/config/loki/loki-config.yaml:/etc/loki/local-config.yaml:ro,Z
+
+PublishPort=127.0.0.1:3100:3100
+
+Exec=-config.file=/etc/loki/local-config.yaml
+
+[Service]
+Restart=always
+RestartSec=5
+TimeoutStartSec=600
+
+CPUQuota=200%
+MemoryMax=1536M
+MemorySwapMax=0
+
+[Install]
+WantedBy=default.target

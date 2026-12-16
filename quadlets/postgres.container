@@ -1,0 +1,47 @@
+[Unit]
+Description=PostgreSQL 19 (trixie) Shared Database
+After=local-fs.target network-online.target
+RequiresMountsFor=/mnt/postgres-data
+
+[Container]
+Image=docker.io/library/postgres:19-trixie
+ContainerName=postgres19
+UserNS=keep-id:uid=999,gid=999
+Network=homelab.network
+NetworkAlias=postgres
+
+Volume=/mnt/postgres-data/pgdata:/var/lib/postgresql:Z
+Volume=/home/orpheezt/personal/homelab/config/postgres/init-databases.sh:/docker-entrypoint-initdb.d/01-init-databases.sh:ro,Z
+
+PublishPort=127.0.0.1:5432:5432
+
+Secret=postgres_password,type=env,target=POSTGRES_PASSWORD
+Secret=forgejo_db_password,type=mount
+Secret=alloy_db_password,type=mount
+Environment=POSTGRES_USER=postgres
+Environment=POSTGRES_DB=postgres
+Environment=POSTGRES_INITDB_ARGS=--auth-local=scram-sha-256 --auth-host=scram-sha-256
+
+# Low-concurrency shared homelab tuning + pg_stat_statements for observability
+Exec=postgres -c shared_preload_libraries=pg_stat_statements -c shared_buffers=256MB -c effective_cache_size=1024MB -c work_mem=4MB -c maintenance_work_mem=64MB -c max_connections=100
+
+HealthCmd=pg_isready -U postgres -d postgres
+HealthInterval=30s
+HealthTimeout=5s
+HealthRetries=3
+HealthStartPeriod=15s
+
+[Service]
+Restart=always
+RestartSec=5
+TimeoutStartSec=600
+
+# Resource constraints: min 1 / max 2 cores (priority + quota), min 1G / max 2G RAM
+CPUQuota=200%
+CPUWeight=200
+MemoryMin=1G
+MemoryMax=2G
+MemorySwapMax=0
+
+[Install]
+WantedBy=default.target

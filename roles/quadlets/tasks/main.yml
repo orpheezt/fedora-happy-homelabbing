@@ -1,0 +1,94 @@
+---
+- name: Verify all NVMe partitions are mounted
+  ansible.builtin.command:
+    cmd: "mountpoint -q {{ item.mount }}"
+  loop: "{{ homelab_mounts }}"
+  changed_when: false
+  failed_when: false
+  register: mount_checks
+
+- name: Fail if any NVMe partition is not mounted
+  ansible.builtin.fail:
+    msg: >-
+      {{ item.item.mount }} is not mounted. Run 'sudo ./scripts/adhoc/init-storage.sh'
+      first to provision all /dev/nvme1n1 partitions.
+  loop: "{{ mount_checks.results }}"
+  when: item.rc != 0
+
+- name: Ensure container data subdirectories exist (avoids ext4 lost+found)
+  ansible.builtin.file:
+    path: "{{ item.mount }}/{{ item.subdir }}"
+    state: directory
+    mode: "0750"
+  loop: "{{ homelab_mounts }}"
+
+- name: Enable and start user Podman API socket (for podman-exporter)
+  ansible.builtin.systemd_service:
+    name: podman.socket
+    scope: user
+    enabled: true
+    state: started
+
+- name: Ensure user Quadlet and state directories exist
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0755"
+  loop:
+    - "{{ lookup('env', 'HOME') }}/.config/containers/systemd"
+    - "{{ lookup('env', 'HOME') }}/.local/state/homelab-ansible"
+
+- name: Find Quadlet unit files in repository
+  ansible.builtin.find:
+    paths: "{{ playbook_dir }}/quadlets"
+    patterns:
+      - "*.network"
+      - "*.container"
+  register: quadlet_files
+
+- name: Symlink Quadlet files into user systemd directory
+  ansible.builtin.file:
+    src: "{{ item.path }}"
+    dest: "{{ lookup('env', 'HOME') }}/.config/containers/systemd/{{ item.path | basename }}"
+    state: link
+    force: true
+  loop: "{{ quadlet_files.files }}"
+  loop_control:
+    label: "{{ item.path | basename }}"
+
+- name: Reload user systemd daemon to regenerate Quadlet units
+  ansible.builtin.systemd_service:
+    scope: user
+    daemon_reload: true
+
+- name: Record unit and config checksums to detect changes per service
+  ansible.builtin.copy:
+    dest: "{{ lookup('env', 'HOME') }}/.local/state/homelab-ansible/{{ item.name }}.sha256"
+    mode: "0644"
+    content: |
+      {% for rel_path in item.watched_files %}
+      {{ rel_path }}: {{ lookup('file', playbook_dir ~ '/' ~ rel_path) | hash('sha256') }}
+      {% endfor %}
+  loop: "{{ homelab_services }}"
+  loop_control:
+    label: "{{ item.name }}"
+  register: service_checksums
+
+- name: Start homelab services in dependency order
+  ansible.builtin.systemd_service:
+    name: "{{ item.unit }}"
+    scope: user
+    state: started
+  loop: "{{ homelab_services }}"
+  loop_control:
+    label: "{{ item.unit }}"
+
+- name: Restart services whose Quadlet unit or config changed
+  ansible.builtin.systemd_service:
+    name: "{{ item.item.unit }}"
+    scope: user
+    state: restarted
+  loop: "{{ service_checksums.results }}"
+  loop_control:
+    label: "{{ item.item.unit }}"
+  when: item.changed

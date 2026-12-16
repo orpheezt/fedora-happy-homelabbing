@@ -1,0 +1,71 @@
+---
+homelab_mounts:
+  - mount: /mnt/postgres-data
+    subdir: pgdata
+  - mount: /mnt/forgejo-data
+    subdir: data
+  - mount: /mnt/prometheus-data
+    subdir: data
+  - mount: /mnt/loki-data
+    subdir: data
+  - mount: /mnt/tempo-data
+    subdir: data
+  - mount: /mnt/alloy-data
+    subdir: data
+  - mount: /mnt/grafana-data
+    subdir: data
+  - mount: /mnt/seaweedfs-data
+    subdir: data
+
+homelab_services:
+  - name: postgres
+    unit: postgres.service
+    watched_files:
+      - quadlets/postgres.container
+      - config/postgres/init-databases.sh
+  - name: prometheus
+    unit: prometheus.service
+    watched_files:
+      - quadlets/prometheus.container
+      - config/prometheus/prometheus.yml
+  - name: loki
+    unit: loki.service
+    watched_files:
+      - quadlets/loki.container
+      - config/loki/loki-config.yaml
+  - name: tempo
+    unit: tempo.service
+    watched_files:
+      - quadlets/tempo.container
+      - config/tempo/tempo-config.yaml
+  - name: node-exporter
+    unit: node-exporter.service
+    watched_files:
+      - quadlets/node-exporter.container
+  - name: podman-exporter
+    unit: podman-exporter.service
+    watched_files:
+      - quadlets/podman-exporter.container
+  - name: seaweedfs
+    unit: seaweedfs.service
+    watched_files:
+      - quadlets/seaweedfs.container
+  - name: grafana
+    unit: grafana.service
+    watched_files:
+      - quadlets/grafana.container
+      - config/grafana/provisioning/datasources/datasources.yaml
+      - config/grafana/provisioning/dashboards/dashboards.yaml
+  - name: alloy
+    unit: alloy.service
+    watched_files:
+      - quadlets/alloy.container
+      - config/alloy/config.alloy
+  - name: forgejo
+    unit: forgejo.service
+    watched_files:
+      - quadlets/forgejo.container
+
+postgres_service_databases:
+  - name: forgejo
+    secret: forgejo_db_password

@@ -1,0 +1,41 @@
+[Unit]
+Description=Grafana Observability UI
+After=local-fs.target prometheus.service loki.service tempo.service
+Requires=prometheus.service loki.service tempo.service
+RequiresMountsFor=/mnt/grafana-data
+
+[Container]
+Image=docker.io/grafana/grafana:13.4.0
+ContainerName=grafana
+UserNS=keep-id:uid=472,gid=472
+Network=homelab.network
+NetworkAlias=grafana
+
+Volume=/mnt/grafana-data/data:/var/lib/grafana:Z
+Volume=/home/orpheezt/personal/homelab/config/grafana/provisioning:/etc/grafana/provisioning:ro,Z
+
+PublishPort=127.0.0.1:3001:3000
+
+Secret=grafana_admin_password,type=env,target=GF_SECURITY_ADMIN_PASSWORD
+Environment=GF_SECURITY_ADMIN_USER=admin
+Environment=GF_USERS_ALLOW_SIGN_UP=false
+Environment=GF_SECURITY_X_XSS_PROTECTION=false
+Environment=GF_SECURITY_CONTENT_SECURITY_POLICY=true
+
+HealthCmd=curl -sf http://127.0.0.1:3000/api/health || exit 1
+HealthInterval=30s
+HealthTimeout=5s
+HealthRetries=3
+HealthStartPeriod=20s
+
+[Service]
+Restart=always
+RestartSec=5
+TimeoutStartSec=600
+
+CPUQuota=150%
+MemoryMax=1G
+MemorySwapMax=0
+
+[Install]
+WantedBy=default.target

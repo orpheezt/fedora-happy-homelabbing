@@ -1,0 +1,54 @@
+---
+- name: Wait for PostgreSQL 19 to accept connections
+  ansible.builtin.command:
+    cmd: podman exec postgres19 pg_isready -U postgres -d postgres
+  register: pg_ready
+  retries: 20
+  delay: 2
+  until: pg_ready.rc == 0
+  changed_when: false
+
+- name: Lock down admin 'postgres' database (only admin and alloy_monitor)
+  ansible.builtin.command:
+    cmd: >-
+      podman exec -i postgres19 sh -c
+      'PGPASSWORD="$POSTGRES_PASSWORD" psql -U postgres -d postgres -v ON_ERROR_STOP=1 -c
+      "REVOKE CONNECT ON DATABASE postgres FROM PUBLIC;
+       GRANT CONNECT ON DATABASE postgres TO alloy_monitor;"'
+  changed_when: false
+
+- name: Read Podman secret values for service databases
+  ansible.builtin.command:
+    cmd: "podman secret inspect --showsecret --format '{{ '{{' }}.SecretData{{ '}}' }}' {{ item.secret }}"
+  loop: "{{ postgres_service_databases }}"
+  register: svc_db_secrets
+  changed_when: false
+  no_log: true
+
+- name: Ensure each service has an isolated role, database, and pg_stat_statements
+  ansible.builtin.command:
+    cmd: >-
+      podman exec -i postgres19 sh -c
+      'PGPASSWORD="$POSTGRES_PASSWORD" psql -U postgres -d postgres -v ON_ERROR_STOP=1'
+    stdin: |
+      DO $$
+      BEGIN
+        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{{ item.item.name }}') THEN
+          EXECUTE format('CREATE ROLE %I WITH LOGIN PASSWORD %L', '{{ item.item.name }}', '{{ item.stdout | trim }}');
+        END IF;
+      END
+      $$;
+      SELECT format('CREATE DATABASE %I OWNER %I ENCODING ''UTF8''', '{{ item.item.name }}', '{{ item.item.name }}')
+      WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = '{{ item.item.name }}') \gexec
+  loop: "{{ svc_db_secrets.results }}"
+  no_log: true
+  changed_when: false
+
+- name: Ensure pg_stat_statements is enabled in each service database
+  ansible.builtin.command:
+    cmd: >-
+      podman exec -i postgres19 sh -c
+      'PGPASSWORD="$POSTGRES_PASSWORD" psql -U postgres -d {{ item.name }} -v ON_ERROR_STOP=1 -c
+      "CREATE EXTENSION IF NOT EXISTS pg_stat_statements;"'
+  loop: "{{ postgres_service_databases }}"
+  changed_when: false
