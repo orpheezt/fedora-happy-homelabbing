@@ -1,0 +1,31 @@
+[Unit]
+Description=Caddy Local Reverse Proxy
+After=network-online.target forgejo.service grafana.service prometheus.service alloy.service seaweedfs.service
+
+[Container]
+Image=docker.io/library/caddy:2-alpine
+ContainerName=caddy
+Network=homelab.network
+NetworkAlias=caddy
+
+Volume=/home/orpheezt/personal/homelab/config/caddy/Caddyfile:/etc/caddy/Caddyfile:ro,Z
+
+PublishPort=127.0.0.1:80:80
+
+HealthCmd=wget -qO- http://127.0.0.1:2019/config/ >/dev/null || exit 1
+HealthInterval=30s
+HealthTimeout=5s
+HealthRetries=3
+HealthStartPeriod=10s
+
+[Service]
+Restart=always
+RestartSec=5
+TimeoutStartSec=600
+
+CPUQuota=100%
+MemoryMax=256M
+MemorySwapMax=0
+
+[Install]
+WantedBy=default.target

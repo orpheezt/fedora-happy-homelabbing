@@ -21,12 +21,19 @@ Environment=FORGEJO__database__DB_TYPE=postgres
 Environment=FORGEJO__database__HOST=postgres:5432
 Environment=FORGEJO__database__NAME=forgejo
 Environment=FORGEJO__database__USER=forgejo
-Environment=FORGEJO__server__DOMAIN=localhost
-Environment=FORGEJO__server__ROOT_URL=http://localhost:3000/
-Environment=FORGEJO__server__SSH_DOMAIN=localhost
+Environment=FORGEJO__server__DOMAIN=orphee.forgejo
+Environment=FORGEJO__server__ROOT_URL=http://orphee.forgejo/
+Environment=FORGEJO__server__SSH_DOMAIN=orphee.forgejo
 Environment=FORGEJO__server__SSH_PORT=2222
 Environment=FORGEJO__security__INSTALL_LOCK=true
 Environment=FORGEJO__metrics__ENABLED=true
+Environment=FORGEJO__mirror__ENABLED=true
+Environment=FORGEJO__mirror__DEFAULT_INTERVAL=8h
+Environment=FORGEJO__git_0X2E_timeout__MIGRATE=3600
+Environment=FORGEJO__git_0X2E_timeout__MIRROR=1800
+Environment=FORGEJO__git_0X2E_timeout__CLONE=1800
+Environment=FORGEJO__git_0X2E_timeout__PULL=1800
+Environment=FORGEJO__git_0X2E_timeout__GC=1800
 
 HealthCmd=curl -sf http://127.0.0.1:3000/api/healthz || exit 1
 HealthInterval=30s
@@ -40,7 +47,7 @@ RestartSec=5
 TimeoutStartSec=600
 
 CPUQuota=400%
-MemoryMax=2G
+MemoryMax=8G
 MemorySwapMax=0
 
 [Install]

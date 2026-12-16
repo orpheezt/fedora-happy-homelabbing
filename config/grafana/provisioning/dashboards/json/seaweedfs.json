@@ -392,7 +392,7 @@
     {
       "id": 8,
       "type": "timeseries",
-      "title": "Filer Store & gRPC Request Rate",
+      "title": "Filer, gRPC & S3 Request Rate",
       "gridPos": {
         "h": 7,
         "w": 12,
@@ -410,14 +410,20 @@
           "refId": "A"
         },
         {
-          "expr": "sum by (type) (rate(SeaweedFS_filer_grpc_request_total[2m]))",
-          "legendFormat": "grpc {{type}}",
+          "expr": "sum by (method) (rate(SeaweedFS_filer_grpc_request_total[2m]))",
+          "legendFormat": "grpc {{method}}",
           "refId": "B"
+        },
+        {
+          "expr": "sum by (type) (rate(SeaweedFS_s3_request_total[2m]))",
+          "legendFormat": "s3 {{type}}",
+          "refId": "C"
         }
       ],
       "fieldConfig": {
         "defaults": {
           "unit": "reqps",
+          "min": 0,
           "custom": {
             "fillOpacity": 15
           }
@@ -427,6 +433,14 @@
         "tooltip": {
           "mode": "multi",
           "sort": "desc"
+        },
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
         }
       }
     },
@@ -469,6 +483,7 @@
       "fieldConfig": {
         "defaults": {
           "unit": "bytes",
+          "min": 0,
           "custom": {
             "fillOpacity": 15
           }
@@ -478,6 +493,14 @@
         "tooltip": {
           "mode": "multi",
           "sort": "desc"
+        },
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
         }
       }
     },
@@ -522,6 +545,7 @@
       "fieldConfig": {
         "defaults": {
           "unit": "bytes",
+          "min": 0,
           "custom": {
             "fillOpacity": 15
           }
@@ -530,6 +554,14 @@
       "options": {
         "tooltip": {
           "mode": "multi"
+        },
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
         }
       }
     },
@@ -561,14 +593,69 @@
       ],
       "fieldConfig": {
         "defaults": {
+          "min": 0,
           "custom": {
             "fillOpacity": 15
           }
-        }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "CPU %"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percent"
+              },
+              {
+                "id": "custom.axisPlacement",
+                "value": "left"
+              },
+              {
+                "id": "custom.axisLabel",
+                "value": "CPU %"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Goroutines"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "short"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              },
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              },
+              {
+                "id": "custom.axisLabel",
+                "value": "Goroutines"
+              }
+            ]
+          }
+        ]
       },
       "options": {
         "tooltip": {
           "mode": "multi"
+        },
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
         }
       }
     },

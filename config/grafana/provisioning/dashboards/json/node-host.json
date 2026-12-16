@@ -33,7 +33,7 @@
       "title": "Uptime",
       "gridPos": {
         "h": 4,
-        "w": 4,
+        "w": 3,
         "x": 0,
         "y": 1
       },
@@ -69,11 +69,11 @@
     {
       "id": 2,
       "type": "stat",
-      "title": "CPU Cores",
+      "title": "CPU Temp (Tctl)",
       "gridPos": {
         "h": 4,
         "w": 3,
-        "x": 4,
+        "x": 3,
         "y": 1
       },
       "datasource": {
@@ -82,12 +82,12 @@
       },
       "targets": [
         {
-          "expr": "count(node_cpu_seconds_total{mode=\"idle\"})",
+          "expr": "max(node_hwmon_temp_celsius * on(chip, instance) group_left(chip_name) node_hwmon_chip_names{chip_name=\"k10temp\"} * on(chip, sensor, instance) group_left(label) node_hwmon_sensor_label{label=\"Tctl\"})",
           "refId": "A"
         }
       ],
       "options": {
-        "graphMode": "none",
+        "graphMode": "area",
         "reduceOptions": {
           "calcs": [
             "lastNotNull"
@@ -96,12 +96,22 @@
       },
       "fieldConfig": {
         "defaults": {
+          "unit": "celsius",
+          "decimals": 1,
           "thresholds": {
             "mode": "absolute",
             "steps": [
               {
-                "color": "blue",
+                "color": "green",
                 "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 70
+              },
+              {
+                "color": "red",
+                "value": 85
               }
             ]
           }
@@ -115,7 +125,7 @@
       "gridPos": {
         "h": 4,
         "w": 3,
-        "x": 7,
+        "x": 6,
         "y": 1
       },
       "datasource": {
@@ -166,8 +176,8 @@
       "title": "Load Avg (1m / 5m / 15m)",
       "gridPos": {
         "h": 4,
-        "w": 5,
-        "x": 10,
+        "w": 6,
+        "x": 9,
         "y": 1
       },
       "datasource": {
@@ -398,6 +408,7 @@
       "fieldConfig": {
         "defaults": {
           "unit": "percent",
+          "min": 0,
           "custom": {
             "fillOpacity": 40,
             "stacking": {
@@ -410,6 +421,14 @@
         "tooltip": {
           "mode": "multi",
           "sort": "desc"
+        },
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
         }
       }
     },
@@ -452,6 +471,7 @@
       "fieldConfig": {
         "defaults": {
           "unit": "bytes",
+          "min": 0,
           "custom": {
             "fillOpacity": 35,
             "stacking": {
@@ -464,6 +484,14 @@
         "tooltip": {
           "mode": "multi",
           "sort": "desc"
+        },
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
         }
       }
     },
@@ -508,6 +536,7 @@
       "fieldConfig": {
         "defaults": {
           "unit": "Bps",
+          "min": 0,
           "custom": {
             "fillOpacity": 15
           }
@@ -517,6 +546,14 @@
         "tooltip": {
           "mode": "multi",
           "sort": "desc"
+        },
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
         }
       }
     },
@@ -549,6 +586,7 @@
       "fieldConfig": {
         "defaults": {
           "unit": "iops",
+          "min": 0,
           "custom": {
             "fillOpacity": 15
           }
@@ -558,6 +596,14 @@
         "tooltip": {
           "mode": "multi",
           "sort": "desc"
+        },
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
         }
       }
     },
@@ -596,6 +642,14 @@
         "tooltip": {
           "mode": "multi",
           "sort": "desc"
+        },
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
         }
       }
     },
@@ -627,8 +681,8 @@
       },
       "targets": [
         {
-          "expr": "node_hwmon_temp_celsius",
-          "legendFormat": "{{chip}} / {{sensor}}",
+          "expr": "label_replace(label_replace((node_hwmon_temp_celsius * on(chip, instance) group_left(chip_name) node_hwmon_chip_names * on(chip, sensor, instance) group_left(label) node_hwmon_sensor_label) or label_replace((node_hwmon_temp_celsius * on(chip, instance) group_left(chip_name) node_hwmon_chip_names) unless on(chip, sensor, instance) node_hwmon_sensor_label, \"label\", \"$1\", \"sensor\", \"(.+)\"), \"chip_name\", \"$1\", \"chip\", \"nvme_(nvme[0-9]+)\"), \"chip_name\", \"RAM ($1)\", \"chip\", \"i2c_.*_([0-9a-f]+)\")",
+          "legendFormat": "{{chip_name}} / {{label}}",
           "refId": "A"
         }
       ],
@@ -672,7 +726,7 @@
     {
       "id": 14,
       "type": "timeseries",
-      "title": "Network Traffic (RX / TX)",
+      "title": "Network Traffic (RX positive / TX negative)",
       "gridPos": {
         "h": 7,
         "w": 12,
@@ -707,6 +761,15 @@
         "tooltip": {
           "mode": "multi",
           "sort": "desc"
+        },
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "min",
+            "max"
+          ]
         }
       }
     },
@@ -727,7 +790,7 @@
       "type": "table",
       "title": "Mounted Filesystems (ext4 / btrfs / xfs)",
       "gridPos": {
-        "h": 8,
+        "h": 9,
         "w": 24,
         "x": 0,
         "y": 30
@@ -877,6 +940,15 @@
                 }
               }
             ]
+          }
+        ]
+      },
+      "options": {
+        "cellHeight": "sm",
+        "sortBy": [
+          {
+            "displayName": "Mountpoint",
+            "desc": false
           }
         ]
       }

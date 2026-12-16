@@ -65,6 +65,11 @@ homelab_services:
     unit: forgejo.service
     watched_files:
       - quadlets/forgejo.container
+  - name: caddy
+    unit: caddy.service
+    watched_files:
+      - quadlets/caddy.container
+      - config/caddy/Caddyfile
 
 postgres_service_databases:
   - name: forgejo

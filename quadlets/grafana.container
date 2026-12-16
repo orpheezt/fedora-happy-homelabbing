@@ -18,6 +18,8 @@ PublishPort=127.0.0.1:3001:3000
 
 Secret=grafana_admin_password,type=env,target=GF_SECURITY_ADMIN_PASSWORD
 Environment=GF_SECURITY_ADMIN_USER=admin
+Environment=GF_SERVER_DOMAIN=orphee.grafana
+Environment=GF_SERVER_ROOT_URL=http://orphee.grafana/
 Environment=GF_USERS_ALLOW_SIGN_UP=false
 Environment=GF_SECURITY_X_XSS_PROTECTION=false
 Environment=GF_SECURITY_CONTENT_SECURITY_POLICY=true

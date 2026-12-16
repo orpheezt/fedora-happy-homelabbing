@@ -100,20 +100,21 @@
     {
       "id": 5,
       "type": "stat",
-      "title": "Peak NVMe Temp",
+      "title": "Peak Temps (CPU / NVMe)",
       "gridPos": { "h": 3, "w": 4, "x": 12, "y": 1 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
-        { "expr": "max(node_hwmon_temp_celsius{chip=~\"nvme.*\"})", "legendFormat": "NVMe", "refId": "A" }
+        { "expr": "max(node_hwmon_temp_celsius * on(chip, instance) group_left(chip_name) node_hwmon_chip_names{chip_name=\"k10temp\"} * on(chip, sensor, instance) group_left(label) node_hwmon_sensor_label{label=\"Tctl\"})", "legendFormat": "CPU", "refId": "A" },
+        { "expr": "max(node_hwmon_temp_celsius{chip=~\"nvme.*\"})", "legendFormat": "NVMe", "refId": "B" }
       ],
       "fieldConfig": {
         "defaults": {
           "unit": "celsius",
           "decimals": 1,
-          "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "yellow", "value": 60 }, { "color": "red", "value": 75 }] }
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "yellow", "value": 65 }, { "color": "red", "value": 80 }] }
         }
       },
-      "options": { "colorMode": "value", "graphMode": "none", "textMode": "value", "reduceOptions": { "calcs": ["lastNotNull"] } }
+      "options": { "colorMode": "value", "graphMode": "none", "textMode": "value_and_name", "orientation": "vertical", "reduceOptions": { "calcs": ["lastNotNull"] } }
     },
     {
       "id": 6,
@@ -194,7 +195,7 @@
           "refId": "A"
         }
       ],
-      "fieldConfig": { "defaults": { "unit": "percent", "custom": { "fillOpacity": 10, "lineWidth": 2 } } },
+      "fieldConfig": { "defaults": { "unit": "percent", "min": 0, "custom": { "fillOpacity": 10, "lineWidth": 2 } } },
       "options": { "tooltip": { "mode": "multi", "sort": "desc" }, "legend": { "displayMode": "table", "placement": "right", "calcs": ["lastNotNull", "max"] } }
     },
     {
@@ -210,7 +211,7 @@
           "refId": "A"
         }
       ],
-      "fieldConfig": { "defaults": { "unit": "bytes", "custom": { "fillOpacity": 10, "lineWidth": 2 } } },
+      "fieldConfig": { "defaults": { "unit": "bytes", "min": 0, "custom": { "fillOpacity": 10, "lineWidth": 2 } } },
       "options": { "tooltip": { "mode": "multi", "sort": "desc" }, "legend": { "displayMode": "table", "placement": "right", "calcs": ["lastNotNull", "max"] } }
     },
     {
@@ -224,7 +225,7 @@
       "id": 10,
       "type": "table",
       "title": "NVMe Homelab Partitions",
-      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 16 },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 16 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
         { "expr": "node_filesystem_size_bytes{mountpoint=~\"/mnt/.*\"}", "format": "table", "instant": true, "refId": "A" },
@@ -259,32 +260,36 @@
             ]
           }
         ]
+      },
+      "options": {
+        "cellHeight": "sm",
+        "sortBy": [{ "displayName": "Mount", "desc": false }]
       }
     },
     {
       "id": 11,
       "type": "timeseries",
       "title": "Log Volume by Container (lines/min)",
-      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 16 },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 16 },
       "datasource": { "type": "loki", "uid": "loki" },
       "targets": [
         { "expr": "sum by (container_name) (count_over_time({container_name=~\"$container\", level=~\"$level\"}[1m]))", "legendFormat": "{{container_name}}", "refId": "A" }
       ],
-      "fieldConfig": { "defaults": { "unit": "short", "custom": { "drawStyle": "bars", "fillOpacity": 80, "stacking": { "mode": "normal" } } } },
-      "options": { "tooltip": { "mode": "multi", "sort": "desc" }, "legend": { "displayMode": "list", "placement": "bottom" } }
+      "fieldConfig": { "defaults": { "unit": "short", "min": 0, "custom": { "drawStyle": "bars", "fillOpacity": 80, "stacking": { "mode": "normal" } } } },
+      "options": { "tooltip": { "mode": "multi", "sort": "desc" }, "legend": { "displayMode": "table", "placement": "right", "calcs": ["lastNotNull", "max"] } }
     },
     {
       "id": 103,
       "type": "row",
       "title": "Live Container Logs",
-      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 23 },
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 24 },
       "collapsed": false
     },
     {
       "id": 12,
       "type": "logs",
       "title": "Homelab Container Logs ($container / $level)",
-      "gridPos": { "h": 12, "w": 24, "x": 0, "y": 24 },
+      "gridPos": { "h": 12, "w": 24, "x": 0, "y": 25 },
       "datasource": { "type": "loki", "uid": "loki" },
       "targets": [
         { "expr": "{container_name=~\"$container\", level=~\"$level\"}", "refId": "A" }
