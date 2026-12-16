@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+CLUSTER_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+LIBVIRT_URI="qemu:///system"
+KEY="${CLUSTER_DIR}/.state/id_ed25519"
+
+if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+  echo "Usage: ./cluster/info"
+  echo "Show HPC cluster VM states, Tailscale gateway status, and Slurm partition/queue summary."
+  exit 0
+fi
+
+ssh_gw() {
+  ssh -i "$KEY" \
+    -o StrictHostKeyChecking=no \
+    -o UserKnownHostsFile=/dev/null \
+    -o ConnectTimeout=3 \
+    -o LogLevel=ERROR \
+    hpc@10.42.0.10 "$@" 2>/dev/null
+}
+
+declare -A VM_STATES=()
+while read -r _id name state_rest; do
+  [[ -n "${name:-}" ]] && VM_STATES["$name"]="$state_rest"
+done < <(virsh -c "$LIBVIRT_URI" --readonly list --all 2>/dev/null | tail -n +3)
+
+printf '\033[1;36mHPC CLUSTER VMS\033[0m\n'
+printf '  %-16s %-12s %-14s %s\n' "NODE" "ROLE" "IP" "STATE"
+printf '  %-16s %-12s %-14s %s\n' "----------------" "------------" "--------------" "----------"
+for entry in \
+  "hpc-gateway:gateway:10.42.0.10" \
+  "hpc-controller:controller:10.42.0.11" \
+  "hpc-node01:compute:10.42.0.21" \
+  "hpc-node02:compute:10.42.0.22"; do
+  IFS=':' read -r name role ip <<< "$entry"
+  state="${VM_STATES[$name]:-not defined}"
+  printf '  %-16s %-12s %-14s %s\n' "$name" "$role" "$ip" "$state"
+done
+echo
+
+if [[ -f "$KEY" ]]; then
+  printf '\033[1;36mTAILSCALE GATEWAY\033[0m\n'
+  if ts_json="$(ssh_gw "tailscale status --json" || true)" && [[ -n "$ts_json" ]]; then
+    python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+self_node = d.get("Self") or {}
+state = d.get("BackendState", "Unknown")
+dns = (self_node.get("DNSName") or "-").rstrip(".")
+ips = ", ".join(self_node.get("TailscaleIPs") or []) or "-"
+print(f"  State : {state}")
+print(f"  DNS   : {dns}")
+print(f"  IPs   : {ips}")
+' "$ts_json"
+  else
+    echo "  Unavailable (hpc-gateway unreachable or tailscale not running)"
+  fi
+  echo
+
+  printf '\033[1;36mSLURM PARTITIONS (sinfo)\033[0m\n'
+  if sinfo_out="$(ssh_gw "sinfo" || true)" && [[ -n "$sinfo_out" ]]; then
+    sed 's/^/  /' <<< "$sinfo_out"
+  else
+    echo "  Unavailable"
+  fi
+  echo
+
+  printf '\033[1;36mSLURM QUEUE (squeue)\033[0m\n'
+  if squeue_out="$(ssh_gw "squeue" || true)" && [[ -n "$squeue_out" ]]; then
+    sed 's/^/  /' <<< "$squeue_out"
+  else
+    echo "  Unavailable"
+  fi
+fi

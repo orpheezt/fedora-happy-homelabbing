@@ -69,6 +69,8 @@ TCP_PORTS = {
     "5432": "PostgreSQL",
     "2222": "SSH",
     "4317": "OTLP gRPC",
+    "50051": "RBE / CAS gRPC",
+    "50061": "Worker API / Health",
 }
 
 HTTP_PORT_LABELS = {

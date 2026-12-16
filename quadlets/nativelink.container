@@ -1,0 +1,36 @@
+[Unit]
+Description=NativeLink Remote Build Cache & Execution Scheduler
+After=local-fs.target network-online.target alloy.service
+RequiresMountsFor=/mnt/nativelink-data
+
+[Container]
+Image=ghcr.io/tracemachina/nativelink:v1.10.0
+ContainerName=nativelink
+UserNS=keep-id
+Network=homelab.network
+NetworkAlias=nativelink
+
+Volume=/mnt/nativelink-data/data:/var/lib/nativelink:z
+Volume=/home/orpheezt/personal/homelab/config/nativelink/nativelink.json5:/etc/nativelink/nativelink.json5:ro,Z
+
+PublishPort=127.0.0.1:50051:50051
+PublishPort=127.0.0.1:50061:50061
+
+Environment=RUST_LOG=warn
+Environment=NL_OTEL_ENDPOINT=http://alloy:4317
+Environment=OTEL_SERVICE_NAME=nativelink
+Environment=OTEL_METRIC_EXPORT_INTERVAL=15000
+
+Exec=/etc/nativelink/nativelink.json5
+
+[Service]
+Restart=always
+RestartSec=5
+TimeoutStartSec=600
+
+CPUQuota=400%
+MemoryMax=2G
+MemorySwapMax=0
+
+[Install]
+WantedBy=default.target

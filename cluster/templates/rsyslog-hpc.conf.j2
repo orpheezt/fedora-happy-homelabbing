@@ -1,0 +1,17 @@
+# Forward system & Slurm logs via RFC 5424 TCP to Host Grafana Alloy -> Loki
+# Managed by Ansible (cluster/site.yml)
+
+*.* action(
+    type="omfwd"
+    target="{{ hpc_syslog_host }}"
+    port="{{ hpc_syslog_port }}"
+    protocol="tcp"
+    TCP_Framing="octet-counted"
+    template="RSYSLOG_SyslogProtocol23Format"
+    queue.type="LinkedList"
+    queue.filename="hpc_loki_fwd"
+    queue.maxdiskspace="64m"
+    queue.saveonshutdown="on"
+    action.resumeRetryCount="-1"
+    action.resumeInterval="10"
+)

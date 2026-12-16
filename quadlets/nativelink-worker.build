@@ -1,0 +1,10 @@
+[Unit]
+Description=Build NativeLink Remote Execution Worker Image
+
+[Build]
+ImageTag=localhost/nativelink-worker:v1.10.0
+File=/home/orpheezt/personal/homelab/containers/nativelink-worker/Containerfile
+SetWorkingDirectory=/home/orpheezt/personal/homelab/containers/nativelink-worker
+
+[Service]
+TimeoutStartSec=900

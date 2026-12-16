@@ -8,6 +8,7 @@
 *.secret
 *.key
 *.pem
+cluster/.state/
 
 # Python / uv
 __pycache__/

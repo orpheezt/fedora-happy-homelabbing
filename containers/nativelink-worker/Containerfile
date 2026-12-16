@@ -1,0 +1,17 @@
+FROM ghcr.io/tracemachina/nativelink:v1.10.0 AS nativelink-bin
+FROM docker.io/library/ubuntu:26.04
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        g++ \
+        libc6-dev \
+        zlib1g \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=nativelink-bin /nix/store/*/bin/nativelink /usr/local/bin/nativelink
+
+USER ubuntu
+WORKDIR /home/ubuntu
+
+ENTRYPOINT ["/usr/local/bin/nativelink"]

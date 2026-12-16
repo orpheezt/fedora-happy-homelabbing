@@ -1,0 +1,726 @@
+---
+# =============================================================================
+# Play 0: Generate persistent cluster secrets on localhost (idempotent)
+# =============================================================================
+- name: Prepare cluster secrets on control host
+  hosts: localhost
+  gather_facts: false
+  tags: [always]
+  vars:
+    state_dir: "{{ playbook_dir }}/.state"
+  tasks:
+    - name: Ensure state directory exists
+      ansible.builtin.file:
+        path: "{{ state_dir }}"
+        state: directory
+        mode: "0700"
+
+    - name: Generate 256-bit auth/slurm shared key (NIST PQ-safe symmetric)
+      ansible.builtin.shell: |
+        set -euo pipefail
+        dd if=/dev/urandom of="{{ state_dir }}/slurm.key" bs=1 count=32 status=none
+        chmod 0600 "{{ state_dir }}/slurm.key"
+      args:
+        creates: "{{ state_dir }}/slurm.key"
+
+    - name: Generate slurmdbd MariaDB password
+      ansible.builtin.shell: |
+        set -euo pipefail
+        openssl rand -hex 24 > "{{ state_dir }}/slurmdbd.pass"
+        chmod 0600 "{{ state_dir }}/slurmdbd.pass"
+      args:
+        creates: "{{ state_dir }}/slurmdbd.pass"
+
+    - name: Generate internal cluster SSH keypair for user hpc
+      ansible.builtin.command:
+        cmd: "ssh-keygen -t ed25519 -N '' -C '{{ hpc_user }}@{{ hpc_cluster_name }}' -f '{{ state_dir }}/hpc_internal_ed25519'"
+        creates: "{{ state_dir }}/hpc_internal_ed25519"
+
+# =============================================================================
+# Play 1: Base OS, NIST PQC Hardening, Auth & Observability Agents (all nodes)
+# =============================================================================
+- name: Configure base OS, NIST PQC hardening, auth, and observability agents
+  hosts: cluster
+  gather_facts: true
+  tags: [base, security, observability]
+  tasks:
+    - name: Populate /etc/hosts with cluster nodes
+      ansible.builtin.blockinfile:
+        path: /etc/hosts
+        marker: "# {mark} ANSIBLE MANAGED HPC CLUSTER"
+        block: |
+          {% for node in hpc_nodes %}
+          {{ node.ip }} {{ node.name }} {{ node.name }}.{{ hpc_domain }}
+          {% endfor %}
+
+    - name: Ensure consistent slurm group and user across all nodes
+      ansible.builtin.group:
+        name: slurm
+        gid: 64030
+        system: true
+
+    - name: Ensure consistent slurm user across all nodes
+      ansible.builtin.user:
+        name: slurm
+        uid: 64030
+        group: slurm
+        home: /nonexistent
+        shell: /usr/sbin/nologin
+        create_home: false
+        system: true
+
+    - name: Install base, security, and observability packages
+      ansible.builtin.apt:
+        name:
+          - ufw
+          - rsyslog
+          - prometheus-node-exporter
+          - unattended-upgrades
+          - systemd-timesyncd
+          - jq
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Enable time synchronization
+      ansible.builtin.systemd_service:
+        name: systemd-timesyncd
+        enabled: true
+        state: started
+
+    - name: Enable unattended security upgrades
+      ansible.builtin.copy:
+        dest: /etc/apt/apt.conf.d/20auto-upgrades
+        mode: "0644"
+        content: |
+          APT::Periodic::Update-Package-Lists "1";
+          APT::Periodic::Unattended-Upgrade "1";
+
+    - name: Apply kernel and network sysctl hardening
+      ansible.builtin.template:
+        src: templates/sysctl-hardening.conf.j2
+        dest: /etc/sysctl.d/99-hpc-hardening.conf
+        mode: "0644"
+      notify: Reload sysctl
+
+    - name: Enforce OpenSSL 3.5 system-wide TLS 1.3 + NIST FIPS 203 ML-KEM groups
+      ansible.builtin.blockinfile:
+        path: /etc/ssl/openssl.cnf
+        insertafter: "^\\[system_default_sect\\]"
+        marker: "# {mark} ANSIBLE MANAGED NIST PQC TLS"
+        block: |
+          MinProtocol = TLSv1.3
+          Groups = X25519MLKEM768:SecP384r1MLKEM1024:X25519:P-256
+      failed_when: false
+
+    - name: Deploy NIST PQC OpenSSH client config
+      ansible.builtin.template:
+        src: templates/ssh-pqc.conf.j2
+        dest: /etc/ssh/ssh_config.d/99-hpc-pqc.conf
+        mode: "0644"
+
+    - name: Deploy NIST PQC OpenSSH server config
+      ansible.builtin.template:
+        src: templates/sshd-pqc.conf.j2
+        dest: /etc/ssh/sshd_config.d/99-hpc-pqc.conf
+        mode: "0644"
+        validate: "sshd -t -f %s"
+      notify: Reload sshd
+
+    - name: Ensure /etc/slurm directory exists
+      ansible.builtin.file:
+        path: /etc/slurm
+        state: directory
+        owner: slurm
+        group: slurm
+        mode: "0755"
+
+    - name: Distribute 256-bit auth/slurm shared key
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/.state/slurm.key"
+        dest: /etc/slurm/slurm.key
+        owner: slurm
+        group: slurm
+        mode: "0600"
+
+    - name: Configure rsyslog RFC 5424 forwarding to Host Alloy -> Loki
+      ansible.builtin.template:
+        src: templates/rsyslog-hpc.conf.j2
+        dest: /etc/rsyslog.d/90-hpc-loki.conf
+        mode: "0644"
+      notify: Restart rsyslog
+
+    - name: Ensure prometheus-node-exporter is enabled and running
+      ansible.builtin.systemd_service:
+        name: prometheus-node-exporter
+        enabled: true
+        state: started
+
+    - name: Set default UFW policies (deny incoming, allow outgoing)
+      community.general.ufw:
+        direction: "{{ item.direction }}"
+        policy: "{{ item.policy }}"
+      loop:
+        - { direction: incoming, policy: deny }
+        - { direction: outgoing, policy: allow }
+
+    - name: Configure base UFW rules (host Ansible SSH + Alloy metrics)
+      community.general.ufw:
+        rule: allow
+        from_ip: "{{ item.from_ip }}"
+        port: "{{ item.port }}"
+        proto: tcp
+      loop:
+        - { from_ip: "{{ hpc_network.gateway }}", port: "22" }
+        - { from_ip: "{{ hpc_network.gateway }}", port: "9100" }
+
+    - name: Enable UFW
+      community.general.ufw:
+        state: enabled
+
+  handlers:
+    - name: Reload sysctl
+      ansible.builtin.command:
+        cmd: sysctl --system
+      changed_when: false
+
+    - name: Reload sshd
+      ansible.builtin.systemd_service:
+        name: ssh
+        state: reloaded
+
+    - name: Restart rsyslog
+      ansible.builtin.systemd_service:
+        name: rsyslog
+        state: restarted
+
+# =============================================================================
+# Play 2: Controller (NFSv4.2 Server + MariaDB + slurmdbd + slurmctld)
+# =============================================================================
+- name: Configure HPC controller (NFSv4.2, MariaDB, slurmdbd, slurmctld)
+  hosts: controller
+  gather_facts: true
+  tags: [controller, nfs, slurm]
+  vars:
+    hpc_slurmdbd_password: "{{ lookup('file', playbook_dir + '/.state/slurmdbd.pass') | trim }}"
+  tasks:
+    - name: Configure UFW rules for controller (NFSv4.2, Slurm, OpenMetrics)
+      community.general.ufw:
+        rule: allow
+        from_ip: "{{ item.from_ip }}"
+        port: "{{ item.port }}"
+        proto: tcp
+      loop:
+        - { from_ip: "{{ hpc_network.cidr }}", port: "2049" }
+        - { from_ip: "{{ hpc_network.cidr }}", port: "6817" }
+        - { from_ip: "{{ hpc_network.cidr }}", port: "6819" }
+        - { from_ip: "{{ hpc_gateway_ip }}", port: "22" }
+
+    - name: Install NFSv4.2 server, MariaDB, and Slurm controller packages
+      ansible.builtin.apt:
+        name:
+          - nfs-kernel-server
+          - mariadb-server
+          - python3-pymysql
+          - slurmdbd
+          - slurmctld
+          - slurm-client
+        state: present
+
+    - name: Create shared NFS directories
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: directory
+        owner: "{{ item.owner }}"
+        group: "{{ item.group }}"
+        mode: "{{ item.mode }}"
+      loop:
+        - { path: /shared, owner: "{{ hpc_user }}", group: "{{ hpc_user }}", mode: "0755" }
+        - { path: /shared/modulefiles, owner: root, group: root, mode: "0755" }
+        - { path: /shared/modulefiles/openmpi, owner: root, group: root, mode: "0755" }
+        - { path: /shared/modulefiles/gcc, owner: root, group: root, mode: "0755" }
+        - { path: /shared/examples, owner: "{{ hpc_user }}", group: "{{ hpc_user }}", mode: "0755" }
+        - { path: "/home/{{ hpc_user }}/.ssh", owner: "{{ hpc_user }}", group: "{{ hpc_user }}", mode: "0700" }
+
+    - name: Install internal cluster SSH keypair in shared /home/{{ hpc_user }}/.ssh
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/.state/hpc_internal_ed25519"
+        dest: "/home/{{ hpc_user }}/.ssh/id_ed25519"
+        owner: "{{ hpc_user }}"
+        group: "{{ hpc_user }}"
+        mode: "0600"
+
+    - name: Authorize internal cluster SSH key in shared /home/{{ hpc_user }}/.ssh/authorized_keys
+      ansible.posix.authorized_key:
+        user: "{{ hpc_user }}"
+        key: "{{ lookup('file', playbook_dir + '/.state/hpc_internal_ed25519.pub') }}"
+        state: present
+
+    - name: Enforce NFSv4.2-only in /etc/nfs.conf
+      ansible.builtin.copy:
+        dest: /etc/nfs.conf.d/99-hpc-v4only.conf
+        mode: "0644"
+        content: |
+          [nfsd]
+          vers2=n
+          vers3=n
+          vers4=y
+          vers4.0=n
+          vers4.1=n
+          vers4.2=y
+          udp=n
+          tcp=y
+      notify: Restart nfs-server
+
+    - name: Configure /etc/exports for /shared and /home
+      ansible.builtin.copy:
+        dest: /etc/exports
+        mode: "0644"
+        content: |
+          /shared {{ hpc_network.cidr }}(rw,sync,no_subtree_check,no_root_squash)
+          /home   {{ hpc_network.cidr }}(rw,sync,no_subtree_check,no_root_squash)
+      notify: Reload nfs exports
+
+    - name: Ensure nfs-server is enabled and running
+      ansible.builtin.systemd_service:
+        name: nfs-server
+        enabled: true
+        state: started
+
+    - name: Deploy starter Lmod modulefiles to /shared/modulefiles
+      ansible.builtin.template:
+        src: "{{ item.src }}"
+        dest: "{{ item.dest }}"
+        mode: "0644"
+      loop:
+        - { src: templates/openmpi.lua.j2, dest: /shared/modulefiles/openmpi/system.lua }
+        - { src: templates/gcc.lua.j2, dest: /shared/modulefiles/gcc/system.lua }
+
+    - name: Deploy MPI smoke test source and Slurm batch script to /shared/examples
+      ansible.builtin.copy:
+        dest: "{{ item.dest }}"
+        owner: "{{ hpc_user }}"
+        group: "{{ hpc_user }}"
+        mode: "0644"
+        content: "{{ item.content }}"
+      loop:
+        - dest: /shared/examples/hello_mpi.c
+          content: |
+            #include <mpi.h>
+            #include <stdio.h>
+            #include <unistd.h>
+
+            int main(int argc, char **argv) {
+                MPI_Init(&argc, &argv);
+                int rank = 0, size = 0;
+                char host[256];
+                MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+                MPI_Comm_size(MPI_COMM_WORLD, &size);
+                gethostname(host, sizeof(host));
+                printf("Hello from rank %d/%d on %s\n", rank, size, host);
+                MPI_Finalize();
+                return 0;
+            }
+        - dest: /shared/examples/test_mpi.sbatch
+          content: |
+            #!/usr/bin/env bash
+            #SBATCH --job-name=hello_mpi
+            #SBATCH --nodes=2
+            #SBATCH --ntasks-per-node=2
+            #SBATCH --time=00:05:00
+            #SBATCH --output=/shared/examples/hello_mpi.out
+
+            set -euo pipefail
+            source /etc/profile.d/lmod.sh
+            source /etc/profile.d/z99-hpc-lmod.sh
+            module load gcc openmpi
+
+            srun --mpi=pmix /shared/examples/hello_mpi
+
+    - name: Configure MariaDB tuning for Slurm accounting (localhost only)
+      ansible.builtin.copy:
+        dest: /etc/mysql/mariadb.conf.d/99-slurm.cnf
+        mode: "0644"
+        content: |
+          [mysqld]
+          bind-address = 127.0.0.1
+          innodb_buffer_pool_size = 256M
+          innodb_lock_wait_timeout = 900
+          max_allowed_packet = 16M
+      notify: Restart mariadb
+
+    - name: Ensure MariaDB is enabled and running
+      ansible.builtin.systemd_service:
+        name: mariadb
+        enabled: true
+        state: started
+
+    - name: Flush handlers before MariaDB DB/user setup
+      ansible.builtin.meta: flush_handlers
+
+    - name: Create Slurm accounting database and user in MariaDB
+      ansible.builtin.shell: |
+        set -euo pipefail
+        mariadb -u root <<'SQL'
+        CREATE DATABASE IF NOT EXISTS `{{ hpc_slurm_db_name }}`;
+        CREATE USER IF NOT EXISTS '{{ hpc_slurm_db_user }}'@'localhost' IDENTIFIED BY '{{ hpc_slurmdbd_password }}';
+        CREATE USER IF NOT EXISTS '{{ hpc_slurm_db_user }}'@'127.0.0.1' IDENTIFIED BY '{{ hpc_slurmdbd_password }}';
+        ALTER USER '{{ hpc_slurm_db_user }}'@'localhost' IDENTIFIED BY '{{ hpc_slurmdbd_password }}';
+        ALTER USER '{{ hpc_slurm_db_user }}'@'127.0.0.1' IDENTIFIED BY '{{ hpc_slurmdbd_password }}';
+        GRANT ALL PRIVILEGES ON `{{ hpc_slurm_db_name }}`.* TO '{{ hpc_slurm_db_user }}'@'localhost';
+        GRANT ALL PRIVILEGES ON `{{ hpc_slurm_db_name }}`.* TO '{{ hpc_slurm_db_user }}'@'127.0.0.1';
+        FLUSH PRIVILEGES;
+        SQL
+      args:
+        executable: /bin/bash
+      changed_when: false
+      no_log: true
+
+    - name: Ensure Slurm spool and log directories exist
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: slurm
+        group: slurm
+        mode: "0755"
+      loop:
+        - /var/spool/slurm/ctld
+        - /var/log/slurm
+
+    - name: Deploy /etc/slurm/slurmdbd.conf
+      ansible.builtin.template:
+        src: templates/slurmdbd.conf.j2
+        dest: /etc/slurm/slurmdbd.conf
+        owner: slurm
+        group: slurm
+        mode: "0600"
+      notify: Restart slurmdbd
+
+    - name: Deploy /etc/slurm/slurm.conf and /etc/slurm/cgroup.conf (single source of truth)
+      ansible.builtin.template:
+        src: "{{ item.src }}"
+        dest: "{{ item.dest }}"
+        owner: slurm
+        group: slurm
+        mode: "0644"
+      loop:
+        - { src: templates/slurm.conf.j2, dest: /etc/slurm/slurm.conf }
+        - { src: templates/cgroup.conf.j2, dest: /etc/slurm/cgroup.conf }
+      notify: Restart slurmctld
+
+    - name: Enable and start slurmdbd
+      ansible.builtin.systemd_service:
+        name: slurmdbd
+        enabled: true
+        state: started
+
+    - name: Wait for slurmdbd port 6819
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: 6819
+        timeout: 30
+
+    - name: Register cluster in slurmdbd (idempotent)
+      ansible.builtin.shell: |
+        set -euo pipefail
+        if ! sacctmgr -n list cluster format=Cluster | grep -qx "{{ hpc_cluster_name }}"; then
+          sacctmgr -i add cluster "{{ hpc_cluster_name }}"
+          echo "added"
+        fi
+      args:
+        executable: /bin/bash
+      register: cluster_reg
+      changed_when: "'added' in cluster_reg.stdout"
+
+    - name: Enable and start slurmctld
+      ansible.builtin.systemd_service:
+        name: slurmctld
+        enabled: true
+        state: started
+
+    - name: Register default research account and user in slurmdbd (idempotent)
+      ansible.builtin.shell: |
+        set -euo pipefail
+        if ! sacctmgr -n list account format=Account | grep -qx "research"; then
+          sacctmgr -i add account research Description="Research HPC" Organization="Homelab"
+        fi
+        if ! sacctmgr -n list user format=User | grep -qx "{{ hpc_user }}"; then
+          sacctmgr -i add user "{{ hpc_user }}" DefaultAccount=research
+        fi
+      args:
+        executable: /bin/bash
+      changed_when: false
+
+  handlers:
+    - name: Restart nfs-server
+      ansible.builtin.systemd_service:
+        name: nfs-server
+        state: restarted
+
+    - name: Reload nfs exports
+      ansible.builtin.command:
+        cmd: exportfs -ra
+      changed_when: false
+
+    - name: Restart mariadb
+      ansible.builtin.systemd_service:
+        name: mariadb
+        state: restarted
+
+    - name: Restart slurmdbd
+      ansible.builtin.systemd_service:
+        name: slurmdbd
+        state: restarted
+
+    - name: Restart slurmctld
+      ansible.builtin.systemd_service:
+        name: slurmctld
+        state: restarted
+
+# =============================================================================
+# Play 3: NFSv4.2 Client + Research Toolchain (gateway & compute nodes)
+# =============================================================================
+- name: Mount NFSv4.2 shares and install Lmod, OpenMPI, GCC, and uv
+  hosts: gateway,compute
+  gather_facts: true
+  tags: [nfs, toolchain]
+  tasks:
+    - name: Install NFSv4 client and research toolchain packages
+      ansible.builtin.apt:
+        name:
+          - nfs-common
+          - lmod
+          - gcc
+          - g++
+          - gfortran
+          - build-essential
+          - openmpi-bin
+          - libopenmpi-dev
+          - libpmix-dev
+          - python3-venv
+        state: present
+
+    - name: Create /shared mount point
+      ansible.builtin.file:
+        path: /shared
+        state: directory
+        mode: "0755"
+
+    - name: Mount /shared and /home via NFSv4.2
+      ansible.posix.mount:
+        src: "{{ hpc_controller_host }}:{{ item }}"
+        path: "{{ item }}"
+        fstype: nfs4
+        opts: "vers=4.2,defaults,_netdev,noatime"
+        state: mounted
+      loop:
+        - /shared
+        - /home
+
+    - name: Configure Lmod MODULEPATH to include /shared/modulefiles
+      ansible.builtin.copy:
+        dest: /etc/profile.d/z99-hpc-lmod.sh
+        mode: "0644"
+        content: |
+          if [ -d /shared/modulefiles ]; then
+            export MODULEPATH="/shared/modulefiles${MODULEPATH:+:$MODULEPATH}"
+          fi
+
+    - name: Install uv (modern Python package & venv manager)
+      ansible.builtin.shell: |
+        set -euo pipefail
+        curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh
+      args:
+        creates: /usr/local/bin/uv
+
+# =============================================================================
+# Play 4: Compute Nodes (Configless slurmd + cgroups v2)
+# =============================================================================
+- name: Configure Slurm compute nodes (configless slurmd)
+  hosts: compute
+  gather_facts: true
+  tags: [compute, slurm]
+  tasks:
+    - name: Configure UFW rules for compute nodes (slurmd + compute MPI + gateway SSH)
+      community.general.ufw:
+        rule: allow
+        from_ip: "{{ item.from_ip }}"
+        port: "{{ item.port | default(omit) }}"
+        proto: "{{ item.proto | default(omit) }}"
+      loop:
+        - { from_ip: "{{ hpc_network.cidr }}", port: "6818", proto: tcp }
+        - { from_ip: "{{ hpc_gateway_ip }}", port: "22", proto: tcp }
+        - { from_ip: "{{ hpc_network.cidr }}" }
+
+    - name: Install slurmd and slurm-client
+      ansible.builtin.apt:
+        name:
+          - slurmd
+          - slurm-client
+        state: present
+
+    - name: Ensure Slurm compute spool directory exists
+      ansible.builtin.file:
+        path: /var/spool/slurm/d
+        state: directory
+        owner: slurm
+        group: slurm
+        mode: "0755"
+
+    - name: Ensure no stale local slurm.conf blocks configless mode
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/slurm/slurm.conf
+        - /etc/slurm/cgroup.conf
+
+    - name: Configure slurmd systemd drop-in for configless mode
+      ansible.builtin.file:
+        path: /etc/systemd/system/slurmd.service.d
+        state: directory
+        mode: "0755"
+
+    - name: Write slurmd configless override
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/slurmd.service.d/override.conf
+        mode: "0644"
+        content: |
+          [Service]
+          ExecStart=
+          ExecStart=/usr/sbin/slurmd --systemd --conf-server {{ hpc_controller_host }}:6817
+      notify: Restart slurmd
+
+    - name: Enable and start slurmd
+      ansible.builtin.systemd_service:
+        name: slurmd
+        daemon_reload: true
+        enabled: true
+        state: started
+
+  handlers:
+    - name: Restart slurmd
+      ansible.builtin.systemd_service:
+        name: slurmd
+        daemon_reload: true
+        state: restarted
+
+# =============================================================================
+# Play 5: Gateway / Login Node (Configless sackd + Slurm CLI + Tailscale SSH)
+# =============================================================================
+- name: Configure HPC gateway (configless sackd, Slurm CLI, Tailscale SSH)
+  hosts: gateway
+  gather_facts: true
+  tags: [gateway, slurm, tailscale]
+  vars:
+    ts_key_file: "{{ playbook_dir }}/.state/tailscale.key"
+    ts_env_key: "{{ lookup('env', 'TS_AUTHKEY') | default('', true) }}"
+  tasks:
+    - name: Allow inbound traffic on tailscale0 and cluster subnet (srun stdio callbacks) in UFW
+      community.general.ufw:
+        rule: allow
+        interface: "{{ item.interface | default(omit) }}"
+        direction: "{{ item.direction | default(omit) }}"
+        from_ip: "{{ item.from_ip | default(omit) }}"
+      loop:
+        - { interface: tailscale0, direction: in }
+        - { from_ip: "{{ hpc_network.cidr }}" }
+
+    - name: Install slurm-client and sackd
+      ansible.builtin.apt:
+        name:
+          - slurm-client
+          - sackd
+        state: present
+
+    - name: Ensure no stale local slurm.conf blocks configless mode on gateway
+      ansible.builtin.file:
+        path: /etc/slurm/slurm.conf
+        state: absent
+
+    - name: Configure sackd systemd drop-in for configless mode
+      ansible.builtin.file:
+        path: /etc/systemd/system/sackd.service.d
+        state: directory
+        mode: "0755"
+
+    - name: Write sackd configless override
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/sackd.service.d/override.conf
+        mode: "0644"
+        content: |
+          [Service]
+          ExecStart=
+          ExecStart=/usr/sbin/sackd --systemd --conf-server {{ hpc_controller_host }}:6817
+      notify: Restart sackd
+
+    - name: Enable and start sackd
+      ansible.builtin.systemd_service:
+        name: sackd
+        daemon_reload: true
+        enabled: true
+        state: started
+
+    - name: Install Tailscale via official install script (idempotent)
+      ansible.builtin.shell: |
+        set -euo pipefail
+        curl -fsSL https://tailscale.com/install.sh | sh
+      args:
+        creates: /usr/bin/tailscale
+
+    - name: Enable and start tailscaled
+      ansible.builtin.systemd_service:
+        name: tailscaled
+        enabled: true
+        state: started
+
+    - name: Check local tailscale.key file on control host
+      ansible.builtin.stat:
+        path: "{{ ts_key_file }}"
+      delegate_to: localhost
+      become: false
+      register: ts_key_stat
+
+    - name: Determine Tailscale auth key (env or state file)
+      ansible.builtin.set_fact:
+        resolved_ts_authkey: >-
+          {{
+            ts_env_key if ts_env_key | length > 0
+            else (lookup('file', ts_key_file) | trim if ts_key_stat.stat.exists else '')
+          }}
+      no_log: true
+
+    - name: Check current Tailscale status
+      ansible.builtin.command:
+        cmd: tailscale status --json
+      register: ts_status_raw
+      changed_when: false
+      failed_when: false
+
+    - name: Bring up Tailscale on gateway when auth key is provided (Option A - PQC OpenSSH on port 22)
+      ansible.builtin.command:
+        cmd: >-
+          tailscale up --ssh=false
+          --hostname={{ hpc_tailscale_hostname }}
+          {% if hpc_tailscale_tags | length > 0 %}--advertise-tags={{ hpc_tailscale_tags | join(',') }}{% endif %}
+          --authkey={{ resolved_ts_authkey }}
+      when:
+        - resolved_ts_authkey | length > 0
+        - (ts_status_raw.rc != 0) or ((ts_status_raw.stdout | from_json).BackendState | default('') != 'Running')
+      no_log: true
+
+    - name: Remind user to authenticate Tailscale interactively if no auth key was supplied
+      ansible.builtin.debug:
+        msg: >-
+          Tailscale is installed on {{ hpc_tailscale_hostname }} but not yet authenticated.
+          Run: ./cluster/ssh gateway -- sudo tailscale up --ssh=false --hostname={{ hpc_tailscale_hostname }}
+      when:
+        - resolved_ts_authkey | length == 0
+        - (ts_status_raw.rc != 0) or ((ts_status_raw.stdout | from_json).BackendState | default('') != 'Running')
+
+  handlers:
+    - name: Restart sackd
+      ansible.builtin.systemd_service:
+        name: sackd
+        daemon_reload: true
+        state: restarted

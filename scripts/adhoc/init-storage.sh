@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Ad-hoc one-time storage setup for homelab services on /dev/nvme1n1.
-# Idempotently ensures 8 dedicated ext4 partitions (410 GiB total) and mounts them.
+# Idempotently ensures 9 dedicated ext4 partitions (510 GiB total) and mounts them.
 
 DISK="/dev/nvme1n1"
 TARGET_USER="${SUDO_USER:-$USER}"
@@ -38,6 +38,7 @@ PARTITIONS=(
   "6:alloy-data:290GiB:300GiB:/mnt/alloy-data:data"
   "7:grafana-data:300GiB:310GiB:/mnt/grafana-data:data"
   "8:seaweedfs-data:310GiB:410GiB:/mnt/seaweedfs-data:data"
+  "9:nativelink-data:410GiB:510GiB:/mnt/nativelink-data:data"
 )
 
 for entry in "${PARTITIONS[@]}"; do

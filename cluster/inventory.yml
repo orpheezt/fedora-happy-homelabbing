@@ -1,0 +1,27 @@
+---
+all:
+  hosts:
+    localhost:
+      ansible_connection: local
+      ansible_python_interpreter: "{{ ansible_playbook_python }}"
+  children:
+    cluster:
+      vars:
+        ansible_user: "{{ hpc_user }}"
+        ansible_ssh_private_key_file: "{{ playbook_dir }}/.state/id_ed25519"
+        ansible_become: true
+      children:
+        gateway:
+          hosts:
+            hpc-gateway:
+              ansible_host: 10.42.0.10
+        controller:
+          hosts:
+            hpc-controller:
+              ansible_host: 10.42.0.11
+        compute:
+          hosts:
+            hpc-node01:
+              ansible_host: 10.42.0.21
+            hpc-node02:
+              ansible_host: 10.42.0.22

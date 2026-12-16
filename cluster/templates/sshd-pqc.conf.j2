@@ -1,0 +1,25 @@
+# NIST Post-Quantum Cryptography (FIPS 203 ML-KEM-768 hybrid) & SSH hardening
+# Managed by Ansible (cluster/site.yml)
+
+# Enforce PQ-hybrid key exchange only (prevents silent classical downgrade)
+KexAlgorithms mlkem768x25519-sha256,sntrup761x25519-sha512@openssh.com
+
+# Modern AEAD ciphers & Encrypt-then-MAC only
+Ciphers aes256-gcm@openssh.com,chacha20-poly1305@openssh.com
+MACs hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com
+HostKeyAlgorithms ssh-ed25519
+
+# Strict key-based authentication & least privilege
+PermitRootLogin no
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+ChallengeResponseAuthentication no
+AuthenticationMethods publickey
+PubkeyAuthentication yes
+X11Forwarding no
+AllowAgentForwarding no
+MaxAuthTries 3
+LoginGraceTime 30
+{% if inventory_hostname not in groups['gateway'] %}
+AllowTcpForwarding no
+{% endif %}

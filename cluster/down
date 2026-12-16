@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+CLUSTER_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+LIBVIRT_URI="qemu:///system"
+NODES=(hpc-node02 hpc-node01 hpc-gateway hpc-controller)
+
+usage() {
+  cat <<'EOF'
+Usage:
+  ./cluster/down                Gracefully shut down all 4 HPC VMs (preserves disks & state)
+  ./cluster/down --destroy      Destroy VMs, overlay disks, and hpc-net (keeps cached base image)
+  ./cluster/down --destroy -y   Destroy without confirmation prompt
+  ./cluster/down -h | --help    Show this help message
+EOF
+}
+
+DESTROY=0
+AUTO_YES=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --destroy)
+      DESTROY=1
+      shift
+      ;;
+    -y|--yes)
+      AUTO_YES=1
+      shift
+      ;;
+    *)
+      echo "Error: unknown option '$1'." >&2
+      usage >&2
+      exit 1
+      ;;
+  esac
+done
+
+if [[ $DESTROY -eq 1 ]]; then
+  if [[ $AUTO_YES -eq 0 ]]; then
+    read -r -p "Destroy all HPC VMs, overlay disks, and hpc-net? [y/N] " reply
+    if [[ ! "$reply" =~ ^[Yy]$ ]]; then
+      echo "Aborted."
+      exit 0
+    fi
+  fi
+  cd "$CLUSTER_DIR"
+  exec ansible-playbook destroy.yml
+fi
+
+for node in "${NODES[@]}"; do
+  if ! virsh -c "$LIBVIRT_URI" dominfo "$node" >/dev/null 2>&1; then
+    printf '  [skip] %s (not defined)\n' "$node"
+    continue
+  fi
+  state="$(virsh -c "$LIBVIRT_URI" domstate "$node" 2>/dev/null | tr -d '\r' | xargs)"
+  if [[ "$state" == "running" ]]; then
+    printf '  [stop] %s...\n' "$node"
+    virsh -c "$LIBVIRT_URI" shutdown "$node" >/dev/null
+  else
+    printf '  [skip] %s (%s)\n' "$node" "$state"
+  fi
+done
+
+# Wait up to 45s for graceful ACPI shutdown
+deadline=$((SECONDS + 45))
+while (( SECONDS < deadline )); do
+  still_running=0
+  for node in "${NODES[@]}"; do
+    state="$(virsh -c "$LIBVIRT_URI" domstate "$node" 2>/dev/null | tr -d '\r' | xargs || true)"
+    if [[ "$state" == "running" ]]; then
+      still_running=1
+      break
+    fi
+  done
+  [[ $still_running -eq 0 ]] && break
+  sleep 2
+done
+
+for node in "${NODES[@]}"; do
+  state="$(virsh -c "$LIBVIRT_URI" domstate "$node" 2>/dev/null | tr -d '\r' | xargs || true)"
+  if [[ "$state" == "running" ]]; then
+    printf '  [force] %s (timeout, forcing off)\n' "$node"
+    virsh -c "$LIBVIRT_URI" destroy "$node" >/dev/null
+  fi
+done

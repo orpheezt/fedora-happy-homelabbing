@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+CLUSTER_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+KEY="${CLUSTER_DIR}/.state/id_ed25519"
+
+usage() {
+  cat <<'EOF'
+Usage:
+  ./cluster/ssh [node] [-- command...]
+
+Nodes:
+  gateway (default)  -> hpc-gateway (10.42.0.10)
+  controller         -> hpc-controller (10.42.0.11)
+  node01             -> hpc-node01 (10.42.0.21)
+  node02             -> hpc-node02 (10.42.0.22)
+
+Examples:
+  ./cluster/ssh
+  ./cluster/ssh controller
+  ./cluster/ssh gateway -- sinfo
+EOF
+}
+
+if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+  usage
+  exit 0
+fi
+
+TARGET="gateway"
+if [[ $# -gt 0 && "$1" != "--" ]]; then
+  TARGET="$1"
+  shift
+fi
+if [[ "${1:-}" == "--" ]]; then
+  shift
+fi
+
+case "$TARGET" in
+  gateway|hpc-gateway)       HOST="10.42.0.10" ;;
+  controller|hpc-controller) HOST="10.42.0.11" ;;
+  node01|hpc-node01)         HOST="10.42.0.21" ;;
+  node02|hpc-node02)         HOST="10.42.0.22" ;;
+  *)
+    echo "Error: unknown node '$TARGET'." >&2
+    usage >&2
+    exit 1
+    ;;
+esac
+
+if [[ ! -f "$KEY" ]]; then
+  echo "Error: cluster SSH key not found at ${KEY}. Run './cluster/up' first." >&2
+  exit 1
+fi
+
+exec ssh \
+  -i "$KEY" \
+  -o StrictHostKeyChecking=no \
+  -o UserKnownHostsFile=/dev/null \
+  -o LogLevel=ERROR \
+  "hpc@${HOST}" "$@"

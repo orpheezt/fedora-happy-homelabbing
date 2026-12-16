@@ -1,0 +1,71 @@
+---
+hpc_cluster_name: hpc
+hpc_domain: hpc.internal
+hpc_user: hpc
+hpc_user_uid: 2000
+hpc_user_gid: 2000
+
+# Base cloud image (Ubuntu 26.04 LTS Resolute amd64v3)
+hpc_base_image_src: /home/orpheezt/Downloads/resolute-server-cloudimg-amd64v3.img
+hpc_base_vol_name: resolute-base.qcow2
+
+# Libvirt storage pool & network
+hpc_libvirt_uri: qemu:///system
+hpc_pool_name: hpc-pool
+hpc_pool_path: /var/lib/libvirt/images/hpc-cluster
+hpc_network:
+  name: hpc-net
+  bridge: virbr-hpc
+  gateway: 10.42.0.1
+  netmask: 255.255.255.0
+  cidr: 10.42.0.0/24
+  dhcp_start: 10.42.0.100
+  dhcp_end: 10.42.0.200
+
+# Cluster topology (4 VMs: 12 vCPUs, 20 GiB RAM, 90 GiB thin-provisioned qcow2)
+hpc_nodes:
+  - name: hpc-gateway
+    role: gateway
+    ip: 10.42.0.10
+    mac: "52:54:00:42:00:10"
+    vcpus: 2
+    memory_mb: 2048
+    disk_gb: 20
+  - name: hpc-controller
+    role: controller
+    ip: 10.42.0.11
+    mac: "52:54:00:42:00:11"
+    vcpus: 2
+    memory_mb: 2048
+    disk_gb: 30
+  - name: hpc-node01
+    role: compute
+    ip: 10.42.0.21
+    mac: "52:54:00:42:00:21"
+    vcpus: 4
+    memory_mb: 8192
+    disk_gb: 20
+  - name: hpc-node02
+    role: compute
+    ip: 10.42.0.22
+    mac: "52:54:00:42:00:22"
+    vcpus: 4
+    memory_mb: 8192
+    disk_gb: 20
+
+# Slurm settings
+hpc_slurm_partition: compute
+hpc_controller_host: hpc-controller
+hpc_controller_ip: 10.42.0.11
+hpc_gateway_ip: 10.42.0.10
+hpc_slurm_db_name: slurm_acct_db
+hpc_slurm_db_user: slurm
+
+# Observability (host Alloy on virbr-hpc gateway IP)
+hpc_syslog_host: 10.42.0.1
+hpc_syslog_port: 1514
+
+# Tailscale gateway settings
+hpc_tailscale_hostname: hpc-gateway
+hpc_tailscale_tags:
+  - tag:homelab

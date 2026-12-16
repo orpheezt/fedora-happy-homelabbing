@@ -1,0 +1,17 @@
+# SlurmDBd Configuration (Controller-only)
+# Managed by Ansible (cluster/site.yml)
+
+AuthType=auth/slurm
+DbdHost={{ hpc_controller_host }}
+DbdPort=6819
+SlurmUser=slurm
+PidFile=/run/slurmdbd.pid
+DebugLevel=info
+LogFile=/var/log/slurm/slurmdbd.log
+
+StorageType=accounting_storage/mysql
+StorageHost=127.0.0.1
+StoragePort=3306
+StorageUser={{ hpc_slurm_db_user }}
+StoragePass={{ hpc_slurmdbd_password }}
+StorageLoc={{ hpc_slurm_db_name }}

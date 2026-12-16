@@ -1,0 +1,226 @@
+---
+- name: Provision HPC cluster VMs with libvirt and cloud-init
+  hosts: localhost
+  gather_facts: true
+  vars:
+    state_dir: "{{ playbook_dir }}/.state"
+    ssh_key_path: "{{ playbook_dir }}/.state/id_ed25519"
+    cloud_init_dir: "{{ playbook_dir }}/.state/cloud-init"
+  tasks:
+    - name: Verify base cloud image exists
+      ansible.builtin.stat:
+        path: "{{ hpc_base_image_src }}"
+      register: base_img_stat
+      failed_when: not base_img_stat.stat.exists
+
+    - name: Ensure local cluster state directories exist
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0700"
+      loop:
+        - "{{ state_dir }}"
+        - "{{ cloud_init_dir }}"
+
+    - name: Generate cluster-local ED25519 SSH keypair
+      ansible.builtin.command:
+        cmd: "ssh-keygen -t ed25519 -N '' -C '{{ hpc_cluster_name }}-cluster' -f '{{ ssh_key_path }}'"
+        creates: "{{ ssh_key_path }}"
+
+    - name: Read cluster-local SSH public key
+      ansible.builtin.slurp:
+        src: "{{ ssh_key_path }}.pub"
+      register: cluster_pubkey
+
+    - name: Find host user SSH public keys
+      ansible.builtin.find:
+        paths: "{{ ansible_facts['env']['HOME'] }}/.ssh"
+        patterns: "*.pub"
+      register: host_pubkeys
+
+    - name: Read host user SSH public keys
+      ansible.builtin.slurp:
+        src: "{{ item.path }}"
+      loop: "{{ host_pubkeys.files }}"
+      register: host_pubkeys_content
+
+    - name: Build authorized_keys list
+      ansible.builtin.set_fact:
+        hpc_ssh_authorized_keys: >-
+          {{
+            [cluster_pubkey.content | b64decode | trim] +
+            (host_pubkeys_content.results | map(attribute='content') | map('b64decode') | map('trim') | list)
+          }}
+
+    - name: Check if libvirt storage pool exists
+      ansible.builtin.command:
+        cmd: "virsh -c {{ hpc_libvirt_uri }} pool-info {{ hpc_pool_name }}"
+      register: pool_info
+      changed_when: false
+      failed_when: false
+
+    - name: Define, build, and start libvirt storage pool
+      ansible.builtin.shell: |
+        set -euo pipefail
+        virsh -c "{{ hpc_libvirt_uri }}" pool-define-as "{{ hpc_pool_name }}" dir --target "{{ hpc_pool_path }}"
+        virsh -c "{{ hpc_libvirt_uri }}" pool-build "{{ hpc_pool_name }}"
+        virsh -c "{{ hpc_libvirt_uri }}" pool-start "{{ hpc_pool_name }}"
+        virsh -c "{{ hpc_libvirt_uri }}" pool-autostart "{{ hpc_pool_name }}"
+      args:
+        executable: /bin/bash
+      when: pool_info.rc != 0
+
+    - name: Ensure libvirt storage pool is active
+      ansible.builtin.command:
+        cmd: "virsh -c {{ hpc_libvirt_uri }} pool-start {{ hpc_pool_name }}"
+      when:
+        - pool_info.rc == 0
+        - "'State:          running' not in pool_info.stdout"
+
+    - name: Check if base image volume exists in pool
+      ansible.builtin.command:
+        cmd: "virsh -c {{ hpc_libvirt_uri }} vol-info --pool {{ hpc_pool_name }} {{ hpc_base_vol_name }}"
+      register: base_vol_info
+      changed_when: false
+      failed_when: false
+
+    - name: Upload base cloud image into libvirt storage pool
+      ansible.builtin.shell: |
+        set -euo pipefail
+        size="$(stat -c %s '{{ hpc_base_image_src }}')"
+        virsh -c "{{ hpc_libvirt_uri }}" vol-create-as "{{ hpc_pool_name }}" "{{ hpc_base_vol_name }}" "${size}" --format qcow2
+        virsh -c "{{ hpc_libvirt_uri }}" vol-upload --pool "{{ hpc_pool_name }}" "{{ hpc_base_vol_name }}" "{{ hpc_base_image_src }}"
+      args:
+        executable: /bin/bash
+      when: base_vol_info.rc != 0
+
+    - name: Render libvirt network XML
+      ansible.builtin.template:
+        src: templates/hpc-net.xml.j2
+        dest: "{{ state_dir }}/hpc-net.xml"
+        mode: "0644"
+
+    - name: Check if libvirt network exists
+      ansible.builtin.command:
+        cmd: "virsh -c {{ hpc_libvirt_uri }} net-info {{ hpc_network.name }}"
+      register: net_info
+      changed_when: false
+      failed_when: false
+
+    - name: Define, start, and autostart libvirt network
+      ansible.builtin.shell: |
+        set -euo pipefail
+        virsh -c "{{ hpc_libvirt_uri }}" net-define "{{ state_dir }}/hpc-net.xml"
+        virsh -c "{{ hpc_libvirt_uri }}" net-start "{{ hpc_network.name }}"
+        virsh -c "{{ hpc_libvirt_uri }}" net-autostart "{{ hpc_network.name }}"
+      args:
+        executable: /bin/bash
+      when: net_info.rc != 0
+
+    - name: Ensure libvirt network is active
+      ansible.builtin.command:
+        cmd: "virsh -c {{ hpc_libvirt_uri }} net-start {{ hpc_network.name }}"
+      when:
+        - net_info.rc == 0
+        - "'Active:         yes' not in net_info.stdout"
+
+    - name: Check existing libvirt domains
+      ansible.builtin.command:
+        cmd: "virsh -c {{ hpc_libvirt_uri }} domstate {{ item.name }}"
+      loop: "{{ hpc_nodes }}"
+      loop_control:
+        label: "{{ item.name }}"
+      register: dom_states
+      changed_when: false
+      failed_when: false
+
+    - name: Create per-node cloud-init directories
+      ansible.builtin.file:
+        path: "{{ cloud_init_dir }}/{{ item.name }}"
+        state: directory
+        mode: "0700"
+      loop: "{{ hpc_nodes }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Render cloud-init user-data per node
+      ansible.builtin.template:
+        src: templates/cloud-init-user.yml.j2
+        dest: "{{ cloud_init_dir }}/{{ item.name }}/user-data"
+        mode: "0600"
+      loop: "{{ hpc_nodes }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Render cloud-init meta-data per node
+      ansible.builtin.template:
+        src: templates/cloud-init-meta.yml.j2
+        dest: "{{ cloud_init_dir }}/{{ item.name }}/meta-data"
+        mode: "0600"
+      loop: "{{ hpc_nodes }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Create qcow2 overlay and launch missing VMs via virt-install
+      ansible.builtin.shell: |
+        set -euo pipefail
+        vol="{{ item.item.name }}.qcow2"
+        if ! virsh -c "{{ hpc_libvirt_uri }}" vol-info --pool "{{ hpc_pool_name }}" "$vol" >/dev/null 2>&1; then
+          virsh -c "{{ hpc_libvirt_uri }}" vol-create-as \
+            "{{ hpc_pool_name }}" "$vol" "{{ item.item.disk_gb }}G" \
+            --format qcow2 \
+            --backing-vol "{{ hpc_base_vol_name }}" \
+            --backing-vol-format qcow2
+        fi
+        virt-install \
+          --connect "{{ hpc_libvirt_uri }}" \
+          --name "{{ item.item.name }}" \
+          --memory "{{ item.item.memory_mb }}" \
+          --vcpus "{{ item.item.vcpus }}" \
+          --cpu host-passthrough \
+          --machine q35 \
+          --osinfo ubuntu24.04 \
+          --import \
+          --disk "vol={{ hpc_pool_name }}/${vol},bus=virtio,discard=unmap" \
+          --network "network={{ hpc_network.name }},model=virtio,mac={{ item.item.mac }}" \
+          --cloud-init "user-data={{ cloud_init_dir }}/{{ item.item.name }}/user-data,meta-data={{ cloud_init_dir }}/{{ item.item.name }}/meta-data" \
+          --channel unix,target.type=virtio,target.name=org.qemu.guest_agent.0 \
+          --graphics none \
+          --noautoconsole
+      args:
+        executable: /bin/bash
+      loop: "{{ dom_states.results }}"
+      loop_control:
+        label: "{{ item.item.name }}"
+      when: item.rc != 0
+
+    - name: Start existing stopped VMs
+      ansible.builtin.command:
+        cmd: "virsh -c {{ hpc_libvirt_uri }} start {{ item.item.name }}"
+      loop: "{{ dom_states.results }}"
+      loop_control:
+        label: "{{ item.item.name }}"
+      when:
+        - item.rc == 0
+        - "'running' not in item.stdout"
+
+    - name: Wait for SSH on all cluster VMs
+      ansible.builtin.wait_for:
+        host: "{{ item.ip }}"
+        port: 22
+        delay: 5
+        timeout: 180
+      loop: "{{ hpc_nodes }}"
+      loop_control:
+        label: "{{ item.name }} ({{ item.ip }})"
+
+- name: Wait for cloud-init completion on all cluster VMs
+  hosts: cluster
+  gather_facts: false
+  tasks:
+    - name: Wait for cloud-init to finish
+      ansible.builtin.command:
+        cmd: cloud-init status --wait
+      register: ci_status
+      changed_when: false
+      failed_when: ci_status.rc not in [0, 2]

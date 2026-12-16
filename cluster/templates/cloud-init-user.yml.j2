@@ -1,0 +1,31 @@
+#cloud-config
+hostname: {{ item.name }}
+fqdn: {{ item.name }}.{{ hpc_domain }}
+manage_etc_hosts: false
+
+groups:
+  - {{ hpc_user }}
+
+users:
+  - name: {{ hpc_user }}
+    uid: "{{ hpc_user_uid }}"
+    primary_group: {{ hpc_user }}
+    groups: [sudo]
+    shell: /bin/bash
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    lock_passwd: true
+    ssh_authorized_keys:
+{% for key in hpc_ssh_authorized_keys %}
+      - {{ key }}
+{% endfor %}
+
+package_update: true
+packages:
+  - qemu-guest-agent
+  - python3
+  - python3-apt
+  - ca-certificates
+  - curl
+
+runcmd:
+  - [systemctl, enable, --now, qemu-guest-agent]

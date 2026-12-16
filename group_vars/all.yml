@@ -16,6 +16,8 @@ homelab_mounts:
     subdir: data
   - mount: /mnt/seaweedfs-data
     subdir: data
+  - mount: /mnt/nativelink-data
+    subdir: data
 
 homelab_services:
   - name: postgres
@@ -61,6 +63,18 @@ homelab_services:
     watched_files:
       - quadlets/alloy.container
       - config/alloy/config.alloy
+  - name: nativelink
+    unit: nativelink.service
+    watched_files:
+      - quadlets/nativelink.container
+      - config/nativelink/nativelink.json5
+  - name: nativelink-worker
+    unit: nativelink-worker.service
+    watched_files:
+      - quadlets/nativelink-worker.container
+      - quadlets/nativelink-worker.build
+      - containers/nativelink-worker/Containerfile
+      - config/nativelink/worker.json5
   - name: forgejo
     unit: forgejo.service
     watched_files:

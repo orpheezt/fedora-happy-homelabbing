@@ -48,6 +48,7 @@
     patterns:
       - "*.network"
       - "*.container"
+      - "*.build"
   register: quadlet_files
 
 - name: Symlink Quadlet files into user systemd directory

@@ -1,0 +1,104 @@
+{
+  stores: [
+    {
+      name: "GRPC_CAS_STORE",
+      grpc: {
+        instance_name: "",
+        endpoints: [
+          {
+            address: "grpc://nativelink:50051",
+          },
+        ],
+        store_type: "cas",
+      },
+    },
+    {
+      name: "GRPC_AC_STORE",
+      grpc: {
+        instance_name: "",
+        endpoints: [
+          {
+            address: "grpc://nativelink:50051",
+          },
+        ],
+        store_type: "ac",
+      },
+    },
+    {
+      name: "WORKER_FAST_SLOW_STORE",
+      fast_slow: {
+        fast: {
+          filesystem: {
+            content_path: "/var/lib/nativelink/worker/cas/content",
+            temp_path: "/var/lib/nativelink/worker/cas/tmp",
+            eviction_policy: {
+              // 10 GB fast local CAS cache for hardlinking into work_directory
+              max_bytes: 10000000000,
+            },
+          },
+        },
+        slow: {
+          ref_store: {
+            name: "GRPC_CAS_STORE",
+          },
+        },
+      },
+    },
+  ],
+  workers: [
+    {
+      local: {
+        worker_api_endpoint: {
+          uri: "grpc://nativelink:50061",
+        },
+        cas_fast_slow_store: "WORKER_FAST_SLOW_STORE",
+        upload_action_result: {
+          ac_store: "GRPC_AC_STORE",
+        },
+        work_directory: "/var/lib/nativelink/worker/work",
+        platform_properties: {
+          cpu_count: {
+            values: [
+              "16",
+            ],
+          },
+          memory_kb: {
+            values: [
+              "16000000",
+            ],
+          },
+          cpu_arch: {
+            values: [
+              "x86_64",
+            ],
+          },
+          ISA: {
+            values: [
+              "x86-64",
+            ],
+          },
+          OSFamily: {
+            values: [
+              "",
+              "Linux",
+            ],
+          },
+          "container-image": {
+            values: [
+              "",
+            ],
+          },
+          "lre-cc": {
+            values: [
+              "",
+            ],
+          },
+        },
+      },
+    },
+  ],
+  servers: [],
+  global: {
+    max_open_files: 24576,
+  },
+}

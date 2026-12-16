@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+CLUSTER_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+usage() {
+  cat <<'EOF'
+Usage:
+  ./cluster/up [ansible-playbook args...]   Provision VMs (if needed) and configure the HPC cluster
+  ./cluster/up --provision-only [args...]   Only provision/start VMs via libvirt + cloud-init
+  ./cluster/up --configure-only [args...]   Only run Ansible cluster orchestration (site.yml)
+  ./cluster/up -h | --help                  Show this help message
+
+Environment:
+  TS_AUTHKEY                                Optional Tailscale auth key to auto-join hpc-gateway
+
+Examples:
+  ./cluster/up
+  ./cluster/up --configure-only --tags slurm
+  TS_AUTHKEY=tskey-auth-... ./cluster/up
+EOF
+}
+
+if ! command -v ansible-playbook >/dev/null 2>&1; then
+  echo "Error: 'ansible-playbook' not found in PATH." >&2
+  exit 1
+fi
+
+MODE="all"
+case "${1:-}" in
+  -h|--help)
+    usage
+    exit 0
+    ;;
+  --provision-only)
+    MODE="provision"
+    shift
+    ;;
+  --configure-only)
+    MODE="configure"
+    shift
+    ;;
+esac
+
+cd "$CLUSTER_DIR"
+
+if [[ "$MODE" == "all" || "$MODE" == "provision" ]]; then
+  ansible-playbook provision.yml "$@"
+fi
+
+if [[ "$MODE" == "all" || "$MODE" == "configure" ]]; then
+  ansible-playbook site.yml "$@"
+fi

@@ -1,0 +1,429 @@
+#!/usr/bin/env python3
+"""Manage non-admin HPC cluster users, Slurm quotas, workshops, and read-only Grafana sharing."""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import csv
+import json
+import re
+import shlex
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+CLUSTER_DIR = Path(__file__).resolve().parent
+SSH_KEY = CLUSTER_DIR / ".state" / "id_ed25519"
+
+CONTROLLER_IP = "10.42.0.11"
+OTHER_NODES = [
+    ("hpc-gateway", "10.42.0.10"),
+    ("hpc-node01", "10.42.0.21"),
+    ("hpc-node02", "10.42.0.22"),
+]
+
+RESERVED_USERS = {"root", "hpc", "slurm", "ubuntu", "admin", "daemon", "nobody", "www-data"}
+USERNAME_RE = re.compile(r"^[a-z][a-z0-9_-]{1,31}$")
+PUBKEY_PREFIXES = (
+    "ssh-ed25519 ",
+    "sk-ssh-ed25519@openssh.com ",
+    "ecdsa-sha2-nistp256 ",
+    "ecdsa-sha2-nistp384 ",
+    "ecdsa-sha2-nistp521 ",
+    "ssh-rsa ",
+)
+MIN_UID = 2100
+
+GRAFANA_LOCAL_URL = "http://127.0.0.1:3001"
+GRAFANA_DASHBOARD_UID = "hpc-slurm"
+
+
+def ssh_run(host_ip: str, remote_cmd: str, stdin_data: str | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:
+    if not SSH_KEY.is_file():
+        sys.exit(f"Error: cluster SSH key not found at {SSH_KEY}. Run './cluster/up' first.")
+    cmd = [
+        "ssh",
+        "-i", str(SSH_KEY),
+        "-o", "StrictHostKeyChecking=no",
+        "-o", "UserKnownHostsFile=/dev/null",
+        "-o", "ConnectTimeout=5",
+        "-o", "LogLevel=ERROR",
+        f"hpc@{host_ip}",
+        remote_cmd,
+    ]
+    proc = subprocess.run(cmd, input=stdin_data, capture_output=True, text=True)
+    if check and proc.returncode != 0:
+        err = proc.stderr.strip() or proc.stdout.strip()
+        sys.exit(f"Error running command on {host_ip}: {err}")
+    return proc
+
+
+def validate_username(username: str) -> None:
+    if username in RESERVED_USERS:
+        sys.exit(f"Error: username '{username}' is reserved.")
+    if not USERNAME_RE.match(username):
+        sys.exit(f"Error: invalid username '{username}'. Use 2-32 lowercase letters, digits, '-' or '_', starting with a letter.")
+
+
+def resolve_pubkey(pubkey: str | None, pubkey_file: str | None) -> str:
+    raw = ""
+    if pubkey:
+        raw = pubkey.strip()
+    elif pubkey_file:
+        p = Path(pubkey_file).expanduser()
+        if not p.is_file():
+            sys.exit(f"Error: public key file not found: {p}")
+        raw = p.read_text().strip()
+    else:
+        sys.exit("Error: provide either --pubkey or --pubkey-file.")
+
+    lines = [line.strip() for line in raw.splitlines() if line.strip() and not line.strip().startswith("#")]
+    if len(lines) != 1 or not lines[0].startswith(PUBKEY_PREFIXES):
+        sys.exit("Error: invalid SSH public key (expected a single line starting with ssh-ed25519, ecdsa-sha2-*, or ssh-rsa).")
+    return lines[0]
+
+
+def get_or_allocate_uid(username: str) -> int:
+    proc = ssh_run(CONTROLLER_IP, f"id -u {shlex.quote(username)} 2>/dev/null || true")
+    existing = proc.stdout.strip()
+    if existing.isdigit():
+        return int(existing)
+
+    passwd_out = ssh_run(CONTROLLER_IP, "awk -F: '$3 >= 2100 && $3 < 60000 {print $3}' /etc/passwd").stdout
+    used = {int(line) for line in passwd_out.splitlines() if line.strip().isdigit()}
+    uid = MIN_UID
+    while uid in used:
+        uid += 1
+    return uid
+
+
+def format_slurm_mem(mem: str) -> str:
+    m = mem.strip().upper()
+    if re.fullmatch(r"\d+[KMGT]?", m):
+        return m
+    sys.exit(f"Error: invalid --mem '{mem}'. Examples: 2G, 4096M, 8G.")
+
+
+def add_user(username: str, pubkey: str, cpus: int, mem: str, max_jobs: int, account: str) -> None:
+    validate_username(username)
+    mem_val = format_slurm_mem(mem)
+    uid = get_or_allocate_uid(username)
+    u = shlex.quote(username)
+    acc = shlex.quote(account)
+    pk = shlex.quote(pubkey)
+
+    controller_script = f"""set -euo pipefail
+if ! getent group {u} >/dev/null; then
+  sudo groupadd -g {uid} {u}
+fi
+if ! id {u} >/dev/null 2>&1; then
+  sudo useradd -m -u {uid} -g {uid} -s /bin/bash {u}
+  sudo passwd -l {u} >/dev/null 2>&1 || true
+fi
+sudo install -d -m 0755 -o root -g root /shared/workspaces
+sudo install -d -m 0700 -o {u} -g {u} /home/{u}/.ssh
+sudo install -d -m 0700 -o {u} -g {u} /shared/workspaces/{u}
+
+if [ ! -f /home/{u}/.ssh/id_ed25519 ]; then
+  sudo -u {u} ssh-keygen -t ed25519 -N '' -C '{username}@hpc' -f /home/{u}/.ssh/id_ed25519 >/dev/null
+fi
+
+internal_pub="$(sudo cat /home/{u}/.ssh/id_ed25519.pub)"
+{{
+  printf '%s\\n' {pk}
+  printf '%s\\n' "$internal_pub"
+}} | sudo tee /home/{u}/.ssh/authorized_keys >/dev/null
+sudo chown {u}:{u} /home/{u}/.ssh/authorized_keys
+sudo chmod 0600 /home/{u}/.ssh/authorized_keys
+
+if ! sudo sacctmgr -n list account format=Account | awk '{{print $1}}' | grep -qx {acc}; then
+  sudo sacctmgr -i add account {acc} Description="HPC {account} account" Organization="Homelab" >/dev/null
+fi
+if ! sudo sacctmgr -n list user format=User | awk '{{print $1}}' | grep -qx {u}; then
+  sudo sacctmgr -i add user {u} DefaultAccount={acc} >/dev/null
+fi
+sudo sacctmgr -i modify user {u} set MaxTRES=cpu={cpus},mem={mem_val} MaxJobs={max_jobs} >/dev/null
+"""
+    ssh_run(CONTROLLER_IP, "bash -s", stdin_data=controller_script)
+
+    # 2. Mirror matching UID/GID user (without -m) on gateway and compute nodes
+    node_script = f"""set -euo pipefail
+if ! getent group {u} >/dev/null; then
+  sudo groupadd -g {uid} {u}
+fi
+if ! id {u} >/dev/null 2>&1; then
+  sudo useradd -M -u {uid} -g {uid} -s /bin/bash {u}
+  sudo passwd -l {u} >/dev/null 2>&1 || true
+fi
+"""
+    for _name, ip in OTHER_NODES:
+        ssh_run(ip, "bash -s", stdin_data=node_script)
+
+    print(f"  [ok] {username} (uid={uid}, account={account}, MaxTRES=cpu={cpus},mem={mem_val}, MaxJobs={max_jobs})")
+
+
+def remove_user(username: str, purge_home: bool) -> None:
+    validate_username(username)
+    u = shlex.quote(username)
+
+    # Cancel active Slurm jobs and remove from slurmdbd
+    ctrl_pre = f"""set -euo pipefail
+sudo scancel -u {u} 2>/dev/null || true
+if sudo sacctmgr -n list user format=User | awk '{{print $1}}' | grep -qx {u}; then
+  sudo sacctmgr -i delete user {u} >/dev/null
+fi
+"""
+    ssh_run(CONTROLLER_IP, "bash -s", stdin_data=ctrl_pre)
+
+    # Remove user on gateway and compute nodes first
+    node_rm = f"""set -euo pipefail
+if id {u} >/dev/null 2>&1; then
+  sudo pkill -u {u} 2>/dev/null || true
+  sudo userdel {u} 2>/dev/null || true
+fi
+if getent group {u} >/dev/null; then
+  sudo groupdel {u} 2>/dev/null || true
+fi
+"""
+    for _name, ip in OTHER_NODES:
+        ssh_run(ip, "bash -s", stdin_data=node_rm)
+
+    # Remove user on controller (and optionally purge home & workspace)
+    purge_cmd = f"sudo rm -rf /home/{u} /shared/workspaces/{u}" if purge_home else "true"
+    ctrl_rm = f"""set -euo pipefail
+if id {u} >/dev/null 2>&1; then
+  sudo pkill -u {u} 2>/dev/null || true
+  sudo userdel {u} 2>/dev/null || true
+fi
+if getent group {u} >/dev/null; then
+  sudo groupdel {u} 2>/dev/null || true
+fi
+{purge_cmd}
+"""
+    ssh_run(CONTROLLER_IP, "bash -s", stdin_data=ctrl_rm)
+    suffix = " (home & workspace purged)" if purge_home else " (home preserved)"
+    print(f"  [removed] {username}{suffix}")
+
+
+def list_users() -> None:
+    passwd_out = ssh_run(CONTROLLER_IP, "awk -F: '$3 >= 2100 && $3 < 60000 {print $1, $3}' /etc/passwd").stdout
+    users = []
+    for line in passwd_out.splitlines():
+        parts = line.split()
+        if len(parts) == 2:
+            users.append((parts[0], parts[1]))
+
+    if not users:
+        print("No workshop/guest users configured (UID >= 2100).")
+        return
+
+    assoc_out = ssh_run(
+        CONTROLLER_IP,
+        "sudo sacctmgr -n -P list assoc format=User,Account,MaxTRES,MaxJobs | awk -F'|' '$1 != \"\"'",
+    ).stdout
+    assoc_map: dict[str, tuple[str, str, str]] = {}
+    for line in assoc_out.splitlines():
+        parts = line.split("|")
+        if len(parts) >= 4:
+            assoc_map[parts[0]] = (parts[1] or "-", parts[2] or "-", parts[3] or "-")
+
+    jobs_out = ssh_run(CONTROLLER_IP, "squeue -h -o '%u' 2>/dev/null || true").stdout
+    job_counts: dict[str, int] = {}
+    for line in jobs_out.splitlines():
+        u = line.strip()
+        if u:
+            job_counts[u] = job_counts.get(u, 0) + 1
+
+    print(f"  {'USER':<18} {'UID':<6} {'ACCOUNT':<12} {'MAX_TRES':<20} {'MAX_JOBS':<9} {'ACTIVE_JOBS'}")
+    print(f"  {'-'*18} {'-'*6} {'-'*12} {'-'*20} {'-'*9} {'-'*11}")
+    for uname, uid in sorted(users, key=lambda x: int(x[1])):
+        acc, tres, mjobs = assoc_map.get(uname, ("-", "-", "-"))
+        print(f"  {uname:<18} {uid:<6} {acc:<12} {tres:<20} {mjobs:<9} {job_counts.get(uname, 0)}")
+
+
+def parse_keys_csv(path: str) -> list[tuple[str, str]]:
+    p = Path(path).expanduser()
+    if not p.is_file():
+        sys.exit(f"Error: CSV file not found: {p}")
+    entries: list[tuple[str, str]] = []
+    with p.open(newline="") as f:
+        for lineno, row in enumerate(csv.reader(f), start=1):
+            if not row or not row[0].strip() or row[0].strip().startswith("#"):
+                continue
+            if len(row) < 2:
+                sys.exit(f"Error: {p}:{lineno} expected 'username,ssh_public_key'")
+            uname = row[0].strip()
+            key = row[1].strip()
+            if uname.lower() == "username" and "key" in key.lower():
+                continue
+            validate_username(uname)
+            key = resolve_pubkey(key, None)
+            entries.append((uname, key))
+    return entries
+
+
+def get_grafana_auth_header() -> str:
+    proc = subprocess.run(
+        ["podman", "secret", "inspect", "--showsecret", "--format", "{{.SecretData}}", "grafana_admin_password"],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0 or not proc.stdout.strip():
+        sys.exit("Error: could not read 'grafana_admin_password' Podman secret. Is Grafana deployed via './up'?")
+    pw = proc.stdout.strip()
+    token = base64.b64encode(f"admin:{pw}".encode()).decode()
+    return f"Basic {token}"
+
+
+def get_grafana_public_base_url() -> str:
+    quadlet = CLUSTER_DIR.parent / "quadlets" / "grafana.container"
+    if quadlet.is_file():
+        for line in quadlet.read_text().splitlines():
+            if line.startswith("Environment=GF_SERVER_ROOT_URL="):
+                return line.split("=", 2)[2].rstrip("/")
+    return GRAFANA_LOCAL_URL
+
+
+def grafana_api(method: str, path: str, body: dict | None = None) -> tuple[int, dict]:
+    url = f"{GRAFANA_LOCAL_URL}{path}"
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method)
+    req.add_header("Authorization", get_grafana_auth_header())
+    req.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            raw = resp.read().decode()
+            return resp.status, (json.loads(raw) if raw else {})
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode()
+        try:
+            parsed = json.loads(raw) if raw else {}
+        except json.JSONDecodeError:
+            parsed = {"message": raw}
+        return e.code, parsed
+    except urllib.error.URLError as e:
+        sys.exit(f"Error: could not reach Grafana at {GRAFANA_LOCAL_URL}: {e.reason}")
+
+
+def cmd_dashboard(action: str) -> None:
+    base_url = get_grafana_public_base_url()
+    path = f"/api/dashboards/uid/{GRAFANA_DASHBOARD_UID}/public-dashboards"
+    code, existing = grafana_api("GET", path)
+
+    if action == "status":
+        if code == 200 and existing.get("isEnabled"):
+            token = existing.get("accessToken", "")
+            print(f"Public Dashboard : ENABLED")
+            print(f"Share URL        : {base_url}/public-dashboards/{token}")
+        else:
+            print("Public Dashboard : DISABLED")
+        return
+
+    if action == "enable":
+        if code == 200 and existing.get("uid"):
+            pub_uid = existing["uid"]
+            rc, res = grafana_api(
+                "PATCH",
+                f"{path}/{pub_uid}",
+                {"isEnabled": True, "timeSelectionEnabled": True, "annotationsEnabled": False},
+            )
+        else:
+            rc, res = grafana_api(
+                "POST",
+                path,
+                {"isEnabled": True, "timeSelectionEnabled": True, "annotationsEnabled": False},
+            )
+        if rc not in (200, 201):
+            sys.exit(f"Error enabling Grafana public dashboard (HTTP {rc}): {res}")
+        token = res.get("accessToken", "")
+        print("Public Dashboard : ENABLED (read-only)")
+        print(f"Share URL        : {base_url}/public-dashboards/{token}")
+        print("Note             : Share only 'celestial-grafana' in Tailscale with your friend/workshop.")
+        return
+
+    if action == "disable":
+        if code != 200 or not existing.get("uid"):
+            print("Public Dashboard : already DISABLED")
+            return
+        pub_uid = existing["uid"]
+        rc, res = grafana_api("PATCH", f"{path}/{pub_uid}", {"isEnabled": False})
+        if rc != 200:
+            sys.exit(f"Error disabling Grafana public dashboard (HTTP {rc}): {res}")
+        print("Public Dashboard : DISABLED")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        prog="./cluster/users",
+        description="Manage non-admin HPC cluster users, Slurm quotas, workshops, and read-only Grafana sharing.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_add = sub.add_parser("add", help="Add or update a non-sudo user across all 4 VMs + Slurm")
+    p_add.add_argument("username", help="Linux/Slurm username (e.g. alice)")
+    p_add.add_argument("--pubkey", help="SSH public key string (e.g. 'ssh-ed25519 AAAA...')")
+    p_add.add_argument("--pubkey-file", help="Path to user's .pub file")
+    p_add.add_argument("--cpus", type=int, default=4, help="Slurm MaxTRES CPU cap (default: 4)")
+    p_add.add_argument("--mem", default="4G", help="Slurm MaxTRES memory cap (default: 4G)")
+    p_add.add_argument("--max-jobs", type=int, default=4, help="Slurm MaxJobs cap (default: 4)")
+    p_add.add_argument("--account", default="workshop", help="Slurm account name (default: workshop)")
+
+    p_rm = sub.add_parser("remove", help="Cancel jobs and remove a user across all 4 VMs + Slurm")
+    p_rm.add_argument("username", help="Username to remove")
+    p_rm.add_argument("--purge-home", action="store_true", help="Also delete /home/<user> and /shared/workspaces/<user>")
+
+    sub.add_parser("list", help="List non-admin cluster users, Slurm quotas, and active jobs")
+
+    p_wi = sub.add_parser("workshop-init", help="Batch-add workshop users from a CSV (username,ssh_public_key)")
+    p_wi.add_argument("--keys-file", required=True, help="CSV file with rows: username,ssh_public_key")
+    p_wi.add_argument("--cpus", type=int, default=2, help="Per-user Slurm CPU cap (default: 2)")
+    p_wi.add_argument("--mem", default="4G", help="Per-user Slurm memory cap (default: 4G)")
+    p_wi.add_argument("--max-jobs", type=int, default=2, help="Per-user Slurm MaxJobs cap (default: 2)")
+    p_wi.add_argument("--account", default="workshop", help="Slurm account name (default: workshop)")
+
+    p_wc = sub.add_parser("workshop-clean", help="Batch-remove workshop users by CSV or username prefix")
+    group = p_wc.add_mutually_exclusive_group(required=True)
+    group.add_argument("--keys-file", help="CSV file previously used with workshop-init")
+    group.add_argument("--prefix", help="Remove all UID>=2100 users starting with this prefix")
+    p_wc.add_argument("--purge-home", action="store_true", help="Also delete /home/<user> and /shared/workspaces/<user>")
+
+    p_dash = sub.add_parser("dashboard", help="Manage read-only Grafana Public Dashboard for HPC Cluster (Slurm)")
+    p_dash.add_argument("action", choices=["status", "enable", "disable"], nargs="?", default="status")
+
+    args = parser.parse_args()
+
+    if args.command == "add":
+        key = resolve_pubkey(args.pubkey, args.pubkey_file)
+        add_user(args.username, key, args.cpus, args.mem, args.max_jobs, args.account)
+    elif args.command == "remove":
+        remove_user(args.username, args.purge_home)
+    elif args.command == "list":
+        list_users()
+    elif args.command == "workshop-init":
+        entries = parse_keys_csv(args.keys_file)
+        if not entries:
+            sys.exit("No valid user rows found in CSV.")
+        for uname, key in entries:
+            add_user(uname, key, args.cpus, args.mem, args.max_jobs, args.account)
+        print(f"Done: provisioned {len(entries)} workshop user(s).")
+    elif args.command == "workshop-clean":
+        if args.keys_file:
+            usernames = [u for u, _ in parse_keys_csv(args.keys_file)]
+        else:
+            out = ssh_run(CONTROLLER_IP, "awk -F: '$3 >= 2100 && $3 < 60000 {print $1}' /etc/passwd").stdout
+            usernames = [u.strip() for u in out.splitlines() if u.strip().startswith(args.prefix)]
+        if not usernames:
+            print("No matching users found.")
+            return
+        for uname in usernames:
+            remove_user(uname, args.purge_home)
+        print(f"Done: removed {len(usernames)} user(s).")
+    elif args.command == "dashboard":
+        cmd_dashboard(args.action)
+
+
+if __name__ == "__main__":
+    main()

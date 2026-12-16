@@ -1,0 +1,54 @@
+---
+- name: Destroy HPC cluster VMs, overlay disks, and virtual network
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Destroy and undefine cluster VMs
+      ansible.builtin.shell: |
+        set -euo pipefail
+        if virsh -c "{{ hpc_libvirt_uri }}" dominfo "{{ item.name }}" >/dev/null 2>&1; then
+          virsh -c "{{ hpc_libvirt_uri }}" destroy "{{ item.name }}" >/dev/null 2>&1 || true
+          virsh -c "{{ hpc_libvirt_uri }}" undefine "{{ item.name }}" --nvram >/dev/null 2>&1 || \
+            virsh -c "{{ hpc_libvirt_uri }}" undefine "{{ item.name }}"
+          echo "removed"
+        fi
+      args:
+        executable: /bin/bash
+      loop: "{{ hpc_nodes }}"
+      loop_control:
+        label: "{{ item.name }}"
+      register: vm_rm
+      changed_when: "'removed' in vm_rm.stdout"
+
+    - name: Delete per-VM qcow2 overlay volumes (preserving base image)
+      ansible.builtin.shell: |
+        set -euo pipefail
+        if virsh -c "{{ hpc_libvirt_uri }}" vol-info --pool "{{ hpc_pool_name }}" "{{ item.name }}.qcow2" >/dev/null 2>&1; then
+          virsh -c "{{ hpc_libvirt_uri }}" vol-delete --pool "{{ hpc_pool_name }}" "{{ item.name }}.qcow2"
+          echo "deleted"
+        fi
+      args:
+        executable: /bin/bash
+      loop: "{{ hpc_nodes }}"
+      loop_control:
+        label: "{{ item.name }}.qcow2"
+      register: vol_rm
+      changed_when: "'deleted' in vol_rm.stdout"
+
+    - name: Destroy and undefine libvirt network
+      ansible.builtin.shell: |
+        set -euo pipefail
+        if virsh -c "{{ hpc_libvirt_uri }}" net-info "{{ hpc_network.name }}" >/dev/null 2>&1; then
+          virsh -c "{{ hpc_libvirt_uri }}" net-destroy "{{ hpc_network.name }}" >/dev/null 2>&1 || true
+          virsh -c "{{ hpc_libvirt_uri }}" net-undefine "{{ hpc_network.name }}"
+          echo "removed"
+        fi
+      args:
+        executable: /bin/bash
+      register: net_rm
+      changed_when: "'removed' in net_rm.stdout"
+
+    - name: Clean generated cloud-init state
+      ansible.builtin.file:
+        path: "{{ playbook_dir }}/.state/cloud-init"
+        state: absent

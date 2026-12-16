@@ -48,6 +48,77 @@ prometheus.remote_write "local" {
   }
 }
 
+// =============================================================================
+// HPC Cluster (Slurm 25.11 Native OpenMetrics + Node Exporter + Syslog -> Loki)
+// =============================================================================
+
+prometheus.scrape "hpc_nodes" {
+  targets = [
+    { "__address__" = "10.42.0.10:9100", "cluster" = "hpc", "node" = "hpc-gateway",    "role" = "gateway",    "job" = "hpc-node" },
+    { "__address__" = "10.42.0.11:9100", "cluster" = "hpc", "node" = "hpc-controller", "role" = "controller", "job" = "hpc-node" },
+    { "__address__" = "10.42.0.21:9100", "cluster" = "hpc", "node" = "hpc-node01",     "role" = "compute",    "job" = "hpc-node" },
+    { "__address__" = "10.42.0.22:9100", "cluster" = "hpc", "node" = "hpc-node02",     "role" = "compute",    "job" = "hpc-node" },
+  ]
+  forward_to      = [prometheus.remote_write.local.receiver]
+  scrape_interval = "15s"
+}
+
+prometheus.scrape "hpc_slurm_nodes" {
+  targets         = [{ "__address__" = "10.42.0.11:6817", "cluster" = "hpc", "node" = "hpc-controller", "job" = "hpc-slurm" }]
+  metrics_path    = "/metrics/nodes"
+  forward_to      = [prometheus.remote_write.local.receiver]
+  scrape_interval = "15s"
+}
+
+prometheus.scrape "hpc_slurm_jobs" {
+  targets         = [{ "__address__" = "10.42.0.11:6817", "cluster" = "hpc", "node" = "hpc-controller", "job" = "hpc-slurm" }]
+  metrics_path    = "/metrics/jobs"
+  forward_to      = [prometheus.remote_write.local.receiver]
+  scrape_interval = "15s"
+}
+
+prometheus.scrape "hpc_slurm_partitions" {
+  targets         = [{ "__address__" = "10.42.0.11:6817", "cluster" = "hpc", "node" = "hpc-controller", "job" = "hpc-slurm" }]
+  metrics_path    = "/metrics/partitions"
+  forward_to      = [prometheus.remote_write.local.receiver]
+  scrape_interval = "15s"
+}
+
+prometheus.scrape "hpc_slurm_scheduler" {
+  targets         = [{ "__address__" = "10.42.0.11:6817", "cluster" = "hpc", "node" = "hpc-controller", "job" = "hpc-slurm" }]
+  metrics_path    = "/metrics/scheduler"
+  forward_to      = [prometheus.remote_write.local.receiver]
+  scrape_interval = "15s"
+}
+
+loki.relabel "hpc_syslog" {
+  forward_to = []
+
+  rule {
+    source_labels = ["__syslog_message_hostname"]
+    target_label  = "node"
+  }
+  rule {
+    source_labels = ["__syslog_message_app_name"]
+    target_label  = "service_name"
+  }
+  rule {
+    source_labels = ["__syslog_message_severity"]
+    target_label  = "level"
+  }
+}
+
+loki.source.syslog "hpc_cluster" {
+  listener {
+    address       = "0.0.0.0:1514"
+    protocol      = "tcp"
+    syslog_format = "rfc5424"
+    labels        = { cluster = "hpc", job = "hpc-syslog" }
+  }
+  relabel_rules = loki.relabel.hpc_syslog.rules
+  forward_to    = [loki.write.local.receiver]
+}
+
 loki.relabel "journal" {
   forward_to = []
 
@@ -125,8 +196,13 @@ otelcol.receiver.otlp "default" {
     endpoint = "0.0.0.0:4318"
   }
   output {
-    traces = [otelcol.exporter.otlp.tempo.input]
+    metrics = [otelcol.exporter.prometheus.local.input]
+    traces  = [otelcol.exporter.otlp.tempo.input]
   }
+}
+
+otelcol.exporter.prometheus "local" {
+  forward_to = [prometheus.remote_write.local.receiver]
 }
 
 otelcol.exporter.otlp "tempo" {

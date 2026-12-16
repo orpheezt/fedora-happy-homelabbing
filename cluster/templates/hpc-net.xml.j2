@@ -1,0 +1,23 @@
+<network>
+  <name>{{ hpc_network.name }}</name>
+  <forward mode='nat'/>
+  <bridge name='{{ hpc_network.bridge }}' stp='on' delay='0'/>
+  <domain name='{{ hpc_domain }}' localOnly='yes'/>
+  <dns>
+    <srv service='slurmctld' protocol='tcp' domain='{{ hpc_domain }}' target='{{ hpc_controller_host }}.{{ hpc_domain }}' port='6817' priority='0' weight='100'/>
+{% for node in hpc_nodes %}
+    <host ip='{{ node.ip }}'>
+      <hostname>{{ node.name }}</hostname>
+      <hostname>{{ node.name }}.{{ hpc_domain }}</hostname>
+    </host>
+{% endfor %}
+  </dns>
+  <ip address='{{ hpc_network.gateway }}' netmask='{{ hpc_network.netmask }}'>
+    <dhcp>
+      <range start='{{ hpc_network.dhcp_start }}' end='{{ hpc_network.dhcp_end }}'/>
+{% for node in hpc_nodes %}
+      <host mac='{{ node.mac }}' name='{{ node.name }}' ip='{{ node.ip }}'/>
+{% endfor %}
+    </dhcp>
+  </ip>
+</network>
